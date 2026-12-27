@@ -1,5 +1,5 @@
 <# :
-    @echo off & setlocal & Title Shortcuterie
+    @echo off & setlocal DisableDelayedExpansion & Title Shortcuterie
 
     :: Windows version check (requires Windows 7 or later)
     for /f "tokens=2 delims=[]" %%v in ('ver') do for /f "tokens=2,3 delims=. " %%m in ("%%v") do (set "WINMAJOR=%%m" & set "WINMINOR=%%n")
@@ -15,10 +15,11 @@
     :: The script's path reaches PowerShell through the environment : as a quoted literal,
     :: an apostrophe in a folder name ("Outils d'admin") would end the string.
     set "SHORTCUTERIE_BAT=%~f0"
-    :: Windows PowerShell, else PowerShell 7 where it is the only one
-    set "ps=powershell"
-    if not exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" set "ps=pwsh"
-    %ps% -NoLogo -NoProfile -STA -WindowStyle Hidden -Command ^
+    :: Windows PowerShell of the system's own architecture (Sysnative : seen from a 32-bit program),
+    :: else PowerShell 7 where it is the only one
+    set "ps=pwsh"
+    for %%d in (System32 Sysnative) do if exist "%SystemRoot%\%%d\WindowsPowerShell\v1.0\powershell.exe" set "ps=%SystemRoot%\%%d\WindowsPowerShell\v1.0\powershell.exe"
+    "%ps%" -NoLogo -NoProfile -STA -WindowStyle Hidden -Command ^
         ^
         %= Create loading popup =% ^
         "$M=[Runtime.InteropServices.Marshal];" ^
@@ -73,10 +74,10 @@
     exit /b
 #>
 
-#region ── VERSION & PATHS ─
+#region -- VERSION & PATHS -
 
 $script:AppName       = "Shortcuterie"
-$script:Version       = [version]"1.4"
+$script:Version       = [version]"1.5"
 
 # ---- Remaining functions for Invoke-LoadingPump + updates ----
 $t=$d.DefineType('E','Public,Class')
@@ -100,7 +101,7 @@ $script:LnkName       = "$($script:AppName).lnk"
 $script:TaskbarPinDir = [IO.Path]::Combine($env:APPDATA, "Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
 $script:StartMenuDir  = [Environment]::GetFolderPath("Programs")
 
-#region ── ASSEMBLIES, C# TYPES & DPI ─
+#region -- ASSEMBLIES, C# TYPES & DPI -
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -152,7 +153,7 @@ using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
-// ════ DPI AWARENESS ════
+// ==== DPI AWARENESS ====
 
 public class DPIAware
 {
@@ -177,9 +178,9 @@ public class DPIAware
     }
 }
 
-// ════ TASKBAR / ICO / SHORTCUT ════
+// ==== TASKBAR / ICO / SHORTCUT ====
 
-// ── Taskbar AppUserModelID ──
+// -- Taskbar AppUserModelID --
 public static class TaskBarHelper
 {
     [DllImport("shell32.dll", SetLastError = true)]
@@ -187,7 +188,7 @@ public static class TaskBarHelper
     public static void SetAppId(string id) { SetCurrentProcessExplicitAppUserModelID(id); }
 }
 
-// ── Multi-size ICO builder from Bitmap, Base64, or executable ──
+// -- Multi-size ICO builder from Bitmap, Base64, or executable --
 public static class IcoBuilder
 {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -233,141 +234,53 @@ public static class IcoBuilder
         int longest = Math.Max(1, Math.Max(source.Width, source.Height));
         foreach (int sz in StandardSizes)
         {
-            Bitmap bmp = new Bitmap(sz, sz, PixelFormat.Format32bppArgb);
-            try
+            using (Bitmap bmp = new Bitmap(sz, sz, PixelFormat.Format32bppArgb))
             {
-                Graphics g = Graphics.FromImage(bmp);
-                try
+                using (Graphics g = Graphics.FromImage(bmp))
+                using (ImageAttributes attributes = new ImageAttributes())
                 {
                     g.Clear(Color.Transparent);
                     g.InterpolationMode  = InterpolationMode.HighQualityBicubic;
                     g.SmoothingMode      = SmoothingMode.HighQuality;
                     g.PixelOffsetMode    = PixelOffsetMode.HighQuality;
                     g.CompositingQuality = CompositingQuality.HighQuality;
+                    // The image continues mirrored past its edges, which would otherwise mix with transparency
+                    attributes.SetWrapMode(WrapMode.TileFlipXY);
                     float w = (float)sz * source.Width / longest, h = (float)sz * source.Height / longest;
-                    g.DrawImage(source, (sz - w) / 2f, (sz - h) / 2f, w, h);
+                    float x = (sz - w) / 2f, y = (sz - h) / 2f;
+                    g.DrawImage(source, new PointF[] { new PointF(x, y), new PointF(x + w, y), new PointF(x, y + h) },
+                        new RectangleF(0, 0, source.Width, source.Height), GraphicsUnit.Pixel, attributes);
                 }
-                finally { g.Dispose(); }
-                MemoryStream ms = new MemoryStream();
-                try { bmp.Save(ms, ImageFormat.Png); pngEntries.Add(ms.ToArray()); entrySizes.Add(sz); }
-                finally { ms.Dispose(); }
+                pngEntries.Add(ToPng(bmp)); entrySizes.Add(sz);
             }
-            finally { bmp.Dispose(); }
         }
         return AssembleIco(pngEntries, entrySizes);
+    }
+    private static byte[] ToPng(Bitmap bmp)
+    {
+        using (MemoryStream ms = new MemoryStream()) { bmp.Save(ms, ImageFormat.Png); return ms.ToArray(); }
     }
     // Build a multi-size ICO from a base64-encoded image
     public static byte[] BuildFromBase64(string base64)
     {
-        byte[] raw = Convert.FromBase64String(base64);
-        MemoryStream ms = new MemoryStream(raw);
-        try
-        {
-            Bitmap bmp = new Bitmap(ms);
-            try { return BuildFromBitmap(bmp); }
-            finally { bmp.Dispose(); }
-        }
-        finally { ms.Dispose(); }
+        using (MemoryStream ms = new MemoryStream(Convert.FromBase64String(base64)))
+        using (Bitmap bmp = new Bitmap(ms)) return BuildFromBitmap(bmp);
     }
-    // Build a multi-size ICO by extracting native sizes from an EXE/DLL via PE resource table
+    // Build a multi-size ICO from an icon of an EXE/DLL (its index, or its resource ID when
+    // negative), at the standard sizes up to the largest one it was drawn at ; null when there is none
     public static byte[] BuildFromExecutable(string exePath, int iconIndex)
     {
-        int maxNative = GetMaxNativeSize(exePath, iconIndex);
+        int maxNative = Math.Max(StandardSizes[0], GetMaxNativeSize(exePath, iconIndex));
         List<byte[]> pngEntries = new List<byte[]>();
         List<int> entrySizes = new List<int>();
         foreach (int sz in StandardSizes)
         {
             if (sz > maxNative) break;
-            IntPtr[] hIcons = new IntPtr[1];
-            uint[] ids = new uint[1];
-            uint count = PrivateExtractIcons(exePath, iconIndex, sz, sz, hIcons, ids, 1, 0);
-            if (count > 0 && hIcons[0] != IntPtr.Zero)
-            {
-                Icon ico = Icon.FromHandle(hIcons[0]);
-                try
-                {
-                    Bitmap trueColor = ico.ToBitmap();
-                    try
-                    {
-                        Bitmap bmp = new Bitmap(trueColor.Width, trueColor.Height, PixelFormat.Format32bppArgb);
-                        try
-                        {
-                            Graphics g = Graphics.FromImage(bmp);
-                            try
-                            {
-                                g.Clear(Color.Transparent);
-                                g.DrawImage(trueColor, 0, 0, trueColor.Width, trueColor.Height);
-                            }
-                            finally { g.Dispose(); }
-                            MemoryStream ms = new MemoryStream();
-                            try { bmp.Save(ms, ImageFormat.Png); pngEntries.Add(ms.ToArray()); entrySizes.Add(sz); }
-                            finally { ms.Dispose(); }
-                        }
-                        finally { bmp.Dispose(); }
-                    }
-                    finally { trueColor.Dispose(); }
-                }
-                finally { ico.Dispose(); }
-                DestroyIcon(hIcons[0]);
-            }
+            using (Bitmap bmp = ExtractBitmapAtSize(exePath, iconIndex, sz))
+                if (bmp != null) { pngEntries.Add(ToPng(bmp)); entrySizes.Add(sz); }
         }
         if (pngEntries.Count == 0) return null;
         _lastDiagnostic += " | BuildFromExecutable : " + pngEntries.Count + " sizes extracted (max " + maxNative + "px)";
-        return AssembleIco(pngEntries, entrySizes);
-    }
-    // Build ICO from executable, with fallback probing for resource IDs (negative indices)
-    public static byte[] BuildFromExecutableEx(string exePath, int iconIndex)
-    {
-        // Try standard PE-based extraction first
-        byte[] result = BuildFromExecutable(exePath, iconIndex);
-        if (result != null) return result;
-        // Fallback : probe standard sizes via PrivateExtractIcons (handles resource IDs)
-        List<byte[]> pngEntries = new List<byte[]>();
-        List<int> entrySizes = new List<int>();
-        foreach (int sz in StandardSizes)
-        {
-            IntPtr[] hIcons = new IntPtr[1];
-            uint[] ids = new uint[1];
-            uint count = PrivateExtractIcons(exePath, iconIndex, sz, sz, hIcons, ids, 1, 0);
-            if (count > 0 && hIcons[0] != IntPtr.Zero)
-            {
-                Icon ico = Icon.FromHandle(hIcons[0]);
-                bool stop = false;
-                try
-                {
-                    Bitmap trueColor = ico.ToBitmap();
-                    try
-                    {
-                        Bitmap bmp = new Bitmap(trueColor.Width, trueColor.Height, PixelFormat.Format32bppArgb);
-                        try
-                        {
-                            Graphics g = Graphics.FromImage(bmp);
-                            try
-                            {
-                                g.Clear(Color.Transparent);
-                                g.DrawImage(trueColor, 0, 0, trueColor.Width, trueColor.Height);
-                            }
-                            finally { g.Dispose(); }
-                            // Stop if we get upscaled duplicates (bitmap smaller than requested)
-                            if (bmp.Width < sz && entrySizes.Count > 0) { stop = true; }
-                            else
-                            {
-                                MemoryStream ms = new MemoryStream();
-                                try { bmp.Save(ms, ImageFormat.Png); pngEntries.Add(ms.ToArray()); entrySizes.Add(sz); }
-                                finally { ms.Dispose(); }
-                            }
-                        }
-                        finally { bmp.Dispose(); }
-                    }
-                    finally { trueColor.Dispose(); }
-                }
-                finally { ico.Dispose(); }
-                DestroyIcon(hIcons[0]);
-                if (stop) break;
-            }
-        }
-        if (pngEntries.Count == 0) return null;
-        _lastDiagnostic = "BuildFromExecutableEx : " + pngEntries.Count + " sizes via PrivateExtractIcons probe";
         return AssembleIco(pngEntries, entrySizes);
     }
     // Validate that an icon can actually be extracted at the given index (supports negative resource IDs)
@@ -524,7 +437,14 @@ public static class IcoBuilder
     }
 }
 
-// ── Shortcut helper with ADS-embedded icon support ──
+// -- What a shortcut (.lnk) holds : a file and its arguments, or an item of the shell --
+public class ShortcutData
+{
+    public string TargetPath, Arguments, WorkingDirectory, ShellPath, Description, AppId, IconPath;
+    public int IconIndex;
+}
+
+// -- Shortcuts (.lnk, .url) and items of the shell --
 public static class ShortcutHelper
 {
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -545,297 +465,237 @@ public static class ShortcutHelper
         void Resolve(IntPtr hwnd, int fFlags);
         void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
     }
+    [ComImport, Guid("45E2B4AE-B1C3-11D0-B92F-00A0C90312E1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkDataList {
+        void AddDataBlock(IntPtr pDataBlock); void CopyDataBlock(uint dwSig, out IntPtr ppDataBlock); void RemoveDataBlock(uint dwSig);
+        void GetFlags(out uint pdwFlags); void SetFlags(uint dwFlags);
+    }
     [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IPropertyStore {
-        int GetCount(out uint cProps); int GetAt(uint iProp, out PROPERTYKEY pkey);
-        int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
-        int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv); int Commit();
+        void GetCount(out uint cProps); void GetAt(uint iProp, out PROPERTYKEY pkey);
+        void GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        void SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv); void Commit();
     }
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
     [StructLayout(LayoutKind.Sequential)]
-    private struct PROPVARIANT {
-        public ushort vt; public ushort w1, w2, w3; public IntPtr pwszVal; private IntPtr _padding;
-        public static PROPVARIANT FromString(string v) { PROPVARIANT p = new PROPVARIANT(); p.vt = 31; p.pwszVal = Marshal.StringToCoTaskMemUni(v); return p; }
-    }
+    private struct PROPVARIANT { public ushort vt, w1, w2, w3; public IntPtr pwszVal, padding; }
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")] private class ShellLink { }
-    private static PROPERTYKEY _pkeyAppUserModelId;
-    static ShortcutHelper()
-    {
-        _pkeyAppUserModelId.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
-        _pkeyAppUserModelId.pid = 5;
-    }
+    private const ushort VT_LPWSTR = 31;
+    private const uint SLDF_RUNAS_USER = 0x2000;
+    private const uint SIGDN_NORMALDISPLAY = 0, SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
+    private const string AppsFolder = "shell:AppsFolder\\";
+
     [DllImport("shell32.dll")]
     private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr ILCreateFromPathW(string pszPath);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdnName, out IntPtr ppszName);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
 
-    private static IntPtr ParseShellPath(string shellPath)
+    // -- Items of the shell --
+    private static IntPtr ParseName(string name)
     {
-        // Step 1 : direct parse attempts
-        string[] candidates = new string[] {
-            shellPath,
-            "::" + shellPath,
-            "shell:::" + shellPath
-        };
-        for (int i = 0; i < candidates.Length; i++)
+        IntPtr pidl; uint attributes;
+        return SHParseDisplayName(name, IntPtr.Zero, out pidl, 0, out attributes) == 0 ? pidl : IntPtr.Zero;
+    }
+    // ID list of a shell path : "shell:...", "::{CLSID}", "{CLSID}" or "{known folder}\file"; the
+    // caller frees it. Zero when Windows knows no such item.
+    public static IntPtr ParseShellPath(string shellPath)
+    {
+        foreach (string prefix in new string[] { "", "::", "shell:", "shell:::" })
         {
-            uint sfgao;
-            IntPtr pidl;
-            int hr = SHParseDisplayName(candidates[i], IntPtr.Zero, out pidl, 0, out sfgao);
-            if (hr == 0 && pidl != IntPtr.Zero) return pidl;
+            IntPtr pidl = ParseName(prefix + shellPath);
+            if (pidl != IntPtr.Zero) return pidl;
         }
-        // Step 2 : resolve Known Folder GUID paths like {GUID}\relative.exe
-        if (shellPath.Length > 38 && shellPath[0] == '{')
+        if (shellPath.Length < 38 || shellPath[0] != '{' || shellPath[37] != '}') return IntPtr.Zero;
+        Guid folderId; IntPtr folderPath;
+        try { folderId = new Guid(shellPath.Substring(0, 38)); } catch (FormatException) { return IntPtr.Zero; }
+        if (SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out folderPath) != 0) return IntPtr.Zero;
+        string path = Marshal.PtrToStringUni(folderPath);
+        Marshal.FreeCoTaskMem(folderPath);
+        return ILCreateFromPathW(Path.Combine(path, shellPath.Substring(38).TrimStart('\\')));
+    }
+    private static string GetName(IntPtr pidl, uint form)
+    {
+        IntPtr text;
+        if (pidl == IntPtr.Zero || SHGetNameFromIDList(pidl, form, out text) != 0 || text == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUni(text); } finally { Marshal.FreeCoTaskMem(text); }
+    }
+    // Name the shell shows for an item ("Calculator", "Local Disk (C:)"), or null
+    public static string GetShownName(IntPtr pidl) { return GetName(pidl, SIGDN_NORMALDISPLAY); }
+    // Path of an item, which ParseShellPath reads back, or null. Windows names an application by its
+    // AppID alone : its folder is put before it.
+    public static string GetShellPath(IntPtr pidl)
+    {
+        string name = GetName(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        if (string.IsNullOrEmpty(name) || name.StartsWith("::") || name.StartsWith("\\\\") || name.IndexOf(':') == 1) return name;
+        IntPtr application = ParseName(AppsFolder + name);
+        if (application == IntPtr.Zero) return name;
+        Marshal.FreeCoTaskMem(application);
+        return AppsFolder + name;
+    }
+    public static string GetShellDisplayName(string shellPath)
+    {
+        IntPtr pidl = ParseShellPath(shellPath);
+        try { return GetShownName(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
+    }
+
+    // -- Writing a shortcut --
+    public static void Create(string lnkPath, ShortcutData data)
+    {
+        IShellLink link = (IShellLink)new ShellLink();
+        if (string.IsNullOrEmpty(data.ShellPath)) link.SetPath(data.TargetPath);
+        else
         {
-            int closeBrace = shellPath.IndexOf('}');
-            if (closeBrace == 37)
-            {
-                string guidStr = shellPath.Substring(0, 38);
-                Guid folderId;
-                try { folderId = new Guid(guidStr); } catch { return IntPtr.Zero; }
-                IntPtr ppszPath;
-                int hr = SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out ppszPath);
-                if (hr == 0 && ppszPath != IntPtr.Zero)
-                {
-                    string folderPath = Marshal.PtrToStringUni(ppszPath);
-                    CoTaskMemFree(ppszPath);
-                    string remainder = shellPath.Substring(38).TrimStart('\\');
-                    string fullPath = string.IsNullOrEmpty(remainder)
-                        ? folderPath
-                        : System.IO.Path.Combine(folderPath, remainder);
-                    // Filesystem path : ILCreateFromPathW
-                    IntPtr pidl2 = ILCreateFromPathW(fullPath);
-                    if (pidl2 != IntPtr.Zero) return pidl2;
-                    // Fallback : parse resolved full path
-                    uint sfgao2;
-                    hr = SHParseDisplayName(fullPath, IntPtr.Zero, out pidl2, 0, out sfgao2);
-                    if (hr == 0 && pidl2 != IntPtr.Zero) return pidl2;
-                }
-            }
+            IntPtr pidl = ParseShellPath(data.ShellPath);
+            if (pidl == IntPtr.Zero) throw new ArgumentException("Windows knows no item named " + data.ShellPath);
+            try { link.SetIDList(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
         }
-        return IntPtr.Zero;
+        if (!string.IsNullOrEmpty(data.Arguments)) link.SetArguments(data.Arguments);
+        if (!string.IsNullOrEmpty(data.WorkingDirectory)) link.SetWorkingDirectory(data.WorkingDirectory);
+        if (!string.IsNullOrEmpty(data.IconPath)) link.SetIconLocation(data.IconPath, data.IconIndex);
+        link.SetDescription(data.Description == null ? "" : data.Description);
+        ApplyAppId(link, data.AppId);
+        ((IPersistFile)link).Save(lnkPath, true);
+    }
+    private static PROPERTYKEY AppUserModelIdKey()
+    {
+        PROPERTYKEY key = new PROPERTYKEY();
+        key.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        key.pid = 5;
+        return key;
     }
     private static void ApplyAppId(IShellLink link, string appId)
     {
         if (string.IsNullOrEmpty(appId)) return;
         IPropertyStore store = (IPropertyStore)link;
-        PROPVARIANT pv = PROPVARIANT.FromString(appId);
-        PROPERTYKEY key = _pkeyAppUserModelId;
-        store.SetValue(ref key, ref pv);
-        store.Commit();
-        Marshal.FreeCoTaskMem(pv.pwszVal);
+        PROPERTYKEY key = AppUserModelIdKey();
+        PROPVARIANT value = new PROPVARIANT();
+        value.vt = VT_LPWSTR;
+        value.pwszVal = Marshal.StringToCoTaskMemUni(appId);
+        try { store.SetValue(ref key, ref value); store.Commit(); }
+        finally { Marshal.FreeCoTaskMem(value.pwszVal); }
     }
-    public static void CreateWithEmbeddedIcon(string lnkPath, string targetPath, string arguments, byte[] icoBytes, string appId, string description)
-    {
-        CreateWithEmbeddedIcon(lnkPath, targetPath, arguments, icoBytes, appId, description, null);
-    }
-    public static void CreateWithEmbeddedIcon(string lnkPath, string targetPath, string arguments, byte[] icoBytes, string appId, string description, string workDir)
+
+    // -- Changing a shortcut --
+    // STGM_READWRITE (2) : the property store of a link loaded read-only (0) refuses a change
+    private static IShellLink Load(string lnkPath, int mode)
     {
         IShellLink link = (IShellLink)new ShellLink();
-        link.SetPath(targetPath);
-        link.SetArguments(arguments == null ? "" : arguments);
-        link.SetIconLocation(lnkPath + ":" + IconStreamName(icoBytes), 0);
-        link.SetDescription(description == null ? "" : description);
-        if (!string.IsNullOrEmpty(workDir)) link.SetWorkingDirectory(workDir);
+        ((IPersistFile)link).Load(lnkPath, mode);
+        return link;
+    }
+    // A save over the shortcut would drop its alternate data streams, an embedded icon among them :
+    // the link is saved to another file, whose content is written over the shortcut's
+    private static void SaveInPlace(IShellLink link, string lnkPath)
+    {
+        string savedPath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".lnk");
+        try
+        {
+            ((IPersistFile)link).Save(savedPath, false);
+            AdsHelper.WriteInPlace(lnkPath, File.ReadAllBytes(savedPath));
+        }
+        finally { try { File.Delete(savedPath); } catch { } }
+    }
+    public static void SetAppUserModelId(string lnkPath, string appId)
+    {
+        IShellLink link = Load(lnkPath, 2);
         ApplyAppId(link, appId);
-        ((IPersistFile)link).Save(lnkPath, true);
+        SaveInPlace(link, lnkPath);
     }
-    public static void CreateWithStandardIcon(string lnkPath, string targetPath, string arguments, string iconFilePath, int iconIndex, string appId, string description)
+    // Prepares a shortcut for the place it goes to : the path of its target from there, which finds
+    // the target again when both are moved together, and the icon it keeps itself, if any
+    public static void SetPlace(string lnkPath, string finalPath, string iconPath)
     {
-        CreateWithStandardIcon(lnkPath, targetPath, arguments, iconFilePath, iconIndex, appId, description, null);
+        IShellLink link = Load(lnkPath, 2);
+        link.SetRelativePath(finalPath, 0);
+        if (!string.IsNullOrEmpty(iconPath)) link.SetIconLocation(iconPath, 0);
+        SaveInPlace(link, lnkPath);
     }
-    public static void CreateWithStandardIcon(string lnkPath, string targetPath, string arguments, string iconFilePath, int iconIndex, string appId, string description, string workDir)
+    // Gives a shortcut what its user set on another one that Shortcuterie does not show : shortcut
+    // key, window state, "Run as administrator"
+    public static void CopySettings(string fromLnkPath, string toLnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        link.SetPath(targetPath);
-        link.SetArguments(arguments == null ? "" : arguments);
-        link.SetIconLocation(iconFilePath, iconIndex);
-        link.SetDescription(description == null ? "" : description);
-        if (!string.IsNullOrEmpty(workDir)) link.SetWorkingDirectory(workDir);
-        ApplyAppId(link, appId);
-        ((IPersistFile)link).Save(lnkPath, true);
+        IShellLink from = Load(fromLnkPath, 0);
+        short hotkey; int showCommand; uint flags;
+        from.GetHotkey(out hotkey);
+        from.GetShowCmd(out showCommand);
+        ((IShellLinkDataList)from).GetFlags(out flags);
+        bool runAsAdministrator = (flags & SLDF_RUNAS_USER) != 0;
+        if (hotkey == 0 && showCommand == 1 && !runAsAdministrator) return;
+        IShellLink to = Load(toLnkPath, 2);
+        to.SetHotkey(hotkey);
+        to.SetShowCmd(showCommand);
+        ((IShellLinkDataList)to).GetFlags(out flags);
+        if (runAsAdministrator) ((IShellLinkDataList)to).SetFlags(flags | SLDF_RUNAS_USER);
+        SaveInPlace(to, toLnkPath);
     }
-    // A new icon gets a new icon location : the shell caches icons by location.
-    public static string IconStreamName(byte[] icoBytes)
-    {
-        uint hash = 2166136261;
-        foreach (byte b in icoBytes) { hash ^= b; hash *= 16777619; }
-        return "icon-" + hash.ToString("X8") + ".ico";
-    }
-    public static void UpdateIconOnly(string lnkPath, string iconLocation)
-    {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(260);
-        int index;
-        link.GetIconLocation(sb, sb.Capacity, out index);
-        link.SetIconLocation(iconLocation, index);
-        ((IPersistFile)link).Save(lnkPath, true);
-    }
-    public static string GetDescription(string lnkPath)
-    {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(1024);
-        link.GetDescription(sb, sb.Capacity);
-        return sb.ToString();
-    }
+
+    // -- Reading a shortcut --
     public static string GetTargetPath(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(260);
-        link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
-        return sb.ToString();
+        StringBuilder text = new StringBuilder(260);
+        Load(lnkPath, 0).GetPath(text, text.Capacity, IntPtr.Zero, 0);
+        return text.ToString();
     }
     public static string GetArguments(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(32768);
-        link.GetArguments(sb, sb.Capacity);
-        return sb.ToString();
+        StringBuilder text = new StringBuilder(32768);
+        Load(lnkPath, 0).GetArguments(text, text.Capacity);
+        return text.ToString();
     }
     public static string GetWorkingDirectory(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(260);
-        link.GetWorkingDirectory(sb, sb.Capacity);
-        return sb.ToString();
+        StringBuilder text = new StringBuilder(260);
+        Load(lnkPath, 0).GetWorkingDirectory(text, text.Capacity);
+        return text.ToString();
+    }
+    public static string GetDescription(string lnkPath)
+    {
+        StringBuilder text = new StringBuilder(1024);
+        Load(lnkPath, 0).GetDescription(text, text.Capacity);
+        return text.ToString();
     }
     public static string GetIconPath(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(260);
+        StringBuilder text = new StringBuilder(260);
         int index;
-        link.GetIconLocation(sb, sb.Capacity, out index);
-        return sb.ToString();
+        Load(lnkPath, 0).GetIconLocation(text, text.Capacity, out index);
+        return text.ToString();
     }
     public static int GetIconIndex(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        StringBuilder sb = new StringBuilder(260);
         int index;
-        link.GetIconLocation(sb, sb.Capacity, out index);
+        Load(lnkPath, 0).GetIconLocation(new StringBuilder(260), 260, out index);
         return index;
     }
     public static string GetAppUserModelId(string lnkPath)
     {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
-        IPropertyStore store = (IPropertyStore)link;
-        PROPERTYKEY key = _pkeyAppUserModelId;
-        PROPVARIANT pv;
-        int hr = store.GetValue(ref key, out pv);
-        if (hr == 0 && pv.vt == 31 && pv.pwszVal != IntPtr.Zero)
-        {
-            string result = Marshal.PtrToStringUni(pv.pwszVal);
-            Marshal.FreeCoTaskMem(pv.pwszVal);
-            return result;
-        }
-        return null;
+        IPropertyStore store = (IPropertyStore)Load(lnkPath, 0);
+        PROPERTYKEY key = AppUserModelIdKey();
+        PROPVARIANT value;
+        store.GetValue(ref key, out value);
+        if (value.vt != VT_LPWSTR || value.pwszVal == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUni(value.pwszVal); } finally { Marshal.FreeCoTaskMem(value.pwszVal); }
     }
-    // The link is saved to a temporary file, whose content then replaces the shortcut's in place :
-    // a save over the shortcut would drop its alternate data streams, an embedded icon among them.
-    public static void SetAppUserModelId(string lnkPath, string appId)
+    // ID list of what a shortcut points to, freed by the caller; zero when it points to nothing
+    public static IntPtr GetIdList(string lnkPath)
     {
-        string savedPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".lnk");
-        try
-        {
-            IShellLink link = (IShellLink)new ShellLink();
-            try
-            {
-                // STGM_READWRITE : the property store of a link loaded read-only refuses the change
-                ((IPersistFile)link).Load(lnkPath, 2);
-                ApplyAppId(link, appId);
-                ((IPersistFile)link).Save(savedPath, false);
-            }
-            finally { Marshal.ReleaseComObject(link); }
-            byte[] content = System.IO.File.ReadAllBytes(savedPath);
-            using (System.IO.FileStream stream = new System.IO.FileStream(lnkPath, System.IO.FileMode.Open, System.IO.FileAccess.Write, System.IO.FileShare.Read))
-            {
-                stream.Write(content, 0, content.Length);
-                stream.SetLength(content.Length);
-            }
-        }
-        finally { try { System.IO.File.Delete(savedPath); } catch { } }
-    }
-    // ── PIDL resolution (shell CLSID shortcuts) ──
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdnName, out IntPtr ppszName);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
-    [DllImport("ole32.dll")]
-    private static extern void CoTaskMemFree(IntPtr pv);
-    private const uint SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
-    // Resolve PIDL from an existing .lnk to a parseable shell path
-    public static string GetParsedDisplayName(string lnkPath)
-    {
-        IShellLink link = (IShellLink)new ShellLink();
-        ((IPersistFile)link).Load(lnkPath, 0);
         IntPtr pidl;
-        link.GetIDList(out pidl);
-        if (pidl == IntPtr.Zero) return null;
-        try
-        {
-            IntPtr pszName;
-            int hr = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, out pszName);
-            if (hr != 0 || pszName == IntPtr.Zero) return null;
-            string name = Marshal.PtrToStringUni(pszName);
-            CoTaskMemFree(pszName);
-            return name;
-        }
-        finally { CoTaskMemFree(pidl); }
+        Load(lnkPath, 0).GetIDList(out pidl);
+        return pidl;
     }
-    // Create a shortcut from a shell path (CLSID) with embedded ADS icon
-    public static void CreateShellWithEmbeddedIcon(string lnkPath, string shellPath, byte[] icoBytes, string appId, string description)
+    // Shell path of the item a shortcut points to, or null
+    public static string GetItemPath(string lnkPath)
     {
-        IntPtr pidl = ParseShellPath(shellPath);
-        if (pidl == IntPtr.Zero)
-            throw new System.ComponentModel.Win32Exception(0, "SHParseDisplayName failed for: " + shellPath);
-        IShellLink link = (IShellLink)new ShellLink();
-        link.SetIDList(pidl);
-        CoTaskMemFree(pidl);
-        link.SetIconLocation(lnkPath + ":" + IconStreamName(icoBytes), 0);
-        link.SetDescription(description == null ? "" : description);
-        ApplyAppId(link, appId);
-        ((IPersistFile)link).Save(lnkPath, true);
+        IntPtr pidl = GetIdList(lnkPath);
+        try { return GetShellPath(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
     }
-    // Create a shortcut from a shell path (CLSID) with standard icon reference
-    public static void CreateShellWithStandardIcon(string lnkPath, string shellPath, string iconFilePath, int iconIndex, string appId, string description)
-    {
-        IntPtr pidl = ParseShellPath(shellPath);
-        if (pidl == IntPtr.Zero)
-            throw new System.ComponentModel.Win32Exception(0, "SHParseDisplayName failed for: " + shellPath);
-        IShellLink link = (IShellLink)new ShellLink();
-        link.SetIDList(pidl);
-        CoTaskMemFree(pidl);
-        link.SetIconLocation(iconFilePath, iconIndex);
-        link.SetDescription(description == null ? "" : description);
-        ApplyAppId(link, appId);
-        ((IPersistFile)link).Save(lnkPath, true);
-    }
-    // Display name the shell gives a path ("Calculator" for shell:AppsFolder\...!App,
-    // "Local Disk (C:)" for C:\), or null
-    public static string GetShellDisplayName(string shellPath)
-    {
-        IntPtr pidl = ParseShellPath(shellPath);
-        if (pidl == IntPtr.Zero) return null;
-        try
-        {
-            IntPtr pszName;
-            if (SHGetNameFromIDList(pidl, 0, out pszName) != 0 || pszName == IntPtr.Zero) return null;
-            string name = Marshal.PtrToStringUni(pszName);
-            CoTaskMemFree(pszName);
-            return name;
-        }
-        finally { CoTaskMemFree(pidl); }
-    }
-    // ── Internet shortcuts (.url) ──
+
+    // -- Internet shortcuts (.url) --
     // Written and read by Windows' own object : characters outside the ANSI code page are
     // kept in the [InternetShortcut.W] section it maintains next to the ANSI one.
     [ComImport, Guid("CABB0DA0-DA57-11CF-9974-0020AFD79762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -861,20 +721,29 @@ public static class ShortcutHelper
         ((IUniformResourceLocatorW)shortcut).GetURL(out url);
         return url == null ? "" : url;
     }
+    // The icon Windows gives an address (its browser's) : a file and an index, or null
+    public static string GetUrlIcon(string url, out int index)
+    {
+        object shortcut = new InternetShortcut();
+        StringBuilder file = new StringBuilder(260);
+        ((IUniformResourceLocatorW)shortcut).SetURL(url, 0);
+        ((IShellLink)shortcut).GetIconLocation(file, file.Capacity, out index);
+        return File.Exists(file.ToString()) ? file.ToString() : null;
+    }
     // The system's ANSI code page, in which Windows writes a .url file : Encoding.Default is
     // UTF-8 on .NET (PowerShell 6 and later). Encoding.Default when the code page is unavailable.
     [DllImport("kernel32.dll")]
     private static extern uint GetACP();
-    public static System.Text.Encoding AnsiEncoding()
+    public static Encoding AnsiEncoding()
     {
-        try { return System.Text.Encoding.GetEncoding((int)GetACP()); }
-        catch { return System.Text.Encoding.Default; }
+        try { return Encoding.GetEncoding((int)GetACP()); }
+        catch { return Encoding.Default; }
     }
 }
 
-// ════ FORM & NATIVE ════
+// ==== FORM & NATIVE ====
 
-// ── Borderless resizable form with WndProc event ──
+// -- Borderless resizable form with WndProc event --
 public delegate void WndProcEventHandler(object sender, Message m);
 public class CustomForm : Form
 {
@@ -1021,14 +890,46 @@ public class HintTextBox : TextBox
     protected override void OnTextChanged(EventArgs e) { base.OnTextChanged(e); if (TextLength == 0) Invalidate(); }
 }
 
-// ── DWM ROUNDED CORNERS ──
+// A TextBox with both scroll bars : Windows paints the corner where they meet in a light colour,
+// whatever the theme. It takes the colour of the bars.
+public class TwoBarTextBox : TextBox
+{
+    [DllImport("user32.dll")] private static extern IntPtr GetWindowDC(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
+    [DllImport("gdi32.dll")]  private static extern int GetPixel(IntPtr hdc, int x, int y);
+    private const int WM_NCPAINT = 0x0085;
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg != WM_NCPAINT || Parent == null) return;
+        // The bars lie between the client area and the border, which is the same on every side
+        Rectangle client = RectangleToScreen(ClientRectangle);
+        Point origin = Parent.PointToScreen(Location);
+        int border = client.X - origin.X;
+        Rectangle corner = Rectangle.FromLTRB(client.Right - origin.X, client.Bottom - origin.Y, Width - border, Height - border);
+        if (corner.Width <= 0 || corner.Height <= 0) return;
+        IntPtr hdc = GetWindowDC(Handle);
+        if (hdc == IntPtr.Zero) return;
+        try
+        {
+            // The edge of the vertical bar's last button, just above (-1 : not drawn, out of sight)
+            int bar = GetPixel(hdc, corner.X + 1, corner.Y - corner.Height / 2);
+            if (bar == -1) return;
+            using (Graphics g = Graphics.FromHdc(hdc))
+            using (SolidBrush brush = new SolidBrush(ColorTranslator.FromWin32(bar))) g.FillRectangle(brush, corner);
+        }
+        finally { ReleaseDC(Handle, hdc); }
+    }
+}
+
+// -- DWM ROUNDED CORNERS --
 public static class DwmHelper {
     [DllImport("dwmapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, uint attr, ref int val, uint sz);
     public static void SetRoundedCorners(Form f) { int v=2; DwmSetWindowAttribute(f.Handle,33,ref v,sizeof(int)); }
 }
 
-// ── Drag-and-drop fix for elevated (admin) processes ──
+// -- Drag-and-drop fix for elevated (admin) processes --
 public class DragDropFix {
     [DllImport("shell32.dll")] public static extern void DragAcceptFiles(IntPtr hwnd, bool accept);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint DragQueryFile(IntPtr hDrop, uint iFile, [Out] System.Text.StringBuilder lpszFile, uint cch);
@@ -1054,7 +955,7 @@ public class DragDropFix {
     }
 }
 
-// ── Native helpers ──
+// -- Native helpers --
 public class NativeMethods
 {
     [DllImport("user32.dll", CharSet = CharSet.Auto)] public static extern int SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
@@ -1066,7 +967,7 @@ public class NativeMethods
     public static extern int SendMessageW(IntPtr hWnd, int msg, int wParam, string lParam);
 }
 
-// ── Dark mode : scrollbars + window frame ──
+// -- Dark mode : scrollbars + window frame --
 public static class DarkMode
 {
     [DllImport("uxtheme.dll", EntryPoint = "#135", SetLastError = true)]
@@ -1108,7 +1009,7 @@ public static class DarkMode
     }
 }
 
-// ════ TITLE BAR ════
+// ==== TITLE BAR ====
 
 public class DoubleBufferedPanel : Panel {
     public DoubleBufferedPanel() { DoubleBuffered = true;
@@ -1150,9 +1051,9 @@ public class TitleBarButton : Label {
         BackColor=_normalBack; ForeColor=_normalFore; }
 }
 
-// ════ ADS HELPER & ICON RESOLVER ════
+// ==== ADS HELPER & ICON RESOLVER ====
 
-// ── NTFS Alternate Data Stream reader/writer via CreateFileW ──
+// -- Files and their alternate data streams (NTFS, ReFS), which .NET's file classes cannot open --
 public static class AdsHelper
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -1160,11 +1061,21 @@ public static class AdsHelper
         string lpFileName, uint dwDesiredAccess, uint dwShareMode,
         IntPtr lpSecurityAttributes, uint dwCreationDisposition,
         uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool DeleteFileW(string lpFileName);
     private const uint GENERIC_READ    = 0x80000000;
     private const uint GENERIC_WRITE   = 0x40000000;
     private const uint CREATE_ALWAYS   = 2;
     private const uint OPEN_EXISTING   = 3;
     private const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+    // Name of the stream holding an icon, derived from its content : the shell caches icons by
+    // location, so a new icon needs a new one
+    public static string IconStreamName(byte[] icoBytes)
+    {
+        uint hash = 2166136261;
+        foreach (byte b in icoBytes) { hash ^= b; hash *= 16777619; }
+        return "icon-" + hash.ToString("X8") + ".ico";
+    }
     public static void WriteStream(string filePath, string streamName, byte[] data)
     {
         string adsPath = filePath + ":" + streamName;
@@ -1178,51 +1089,55 @@ public static class AdsHelper
                 fs.Write(data, 0, data.Length);
         }
     }
+    // Content of a stream, null when there is none
     public static byte[] ReadStream(string filePath, string streamName)
     {
-        string adsPath = filePath + ":" + streamName;
-        using (SafeFileHandle h = CreateFileW(adsPath, GENERIC_READ, 1,
+        using (SafeFileHandle h = CreateFileW(filePath + ":" + streamName, GENERIC_READ, 1,
             IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero))
         {
             if (h.IsInvalid) return null;
             using (FileStream fs = new FileStream(h, FileAccess.Read))
             {
                 byte[] data = new byte[fs.Length];
-                int offset = 0;
-                while (offset < data.Length)
-                {
-                    int read = fs.Read(data, offset, data.Length - offset);
-                    if (read <= 0) break;
-                    offset += read;
-                }
+                int offset = 0, read;
+                while (offset < data.Length && (read = fs.Read(data, offset, data.Length - offset)) > 0) offset += read;
                 return data;
             }
         }
     }
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool DeleteFileW(string lpFileName);
+    // Length of a stream, -1 when there is none
+    public static long GetStreamLength(string filePath, string streamName)
+    {
+        using (SafeFileHandle h = CreateFileW(filePath + ":" + streamName, GENERIC_READ, 1,
+            IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero))
+        {
+            if (h.IsInvalid) return -1;
+            using (FileStream fs = new FileStream(h, FileAccess.Read)) return fs.Length;
+        }
+    }
     public static bool DeleteStream(string filePath, string streamName)
     {
         return DeleteFileW(filePath + ":" + streamName);
     }
-    public static long GetStreamLength(string filePath, string streamName)
+    // Replaces the content of an existing file and keeps its streams
+    public static void WriteInPlace(string filePath, byte[] content)
     {
-        string adsPath = filePath + ":" + streamName;
-        using (SafeFileHandle h = CreateFileW(adsPath, GENERIC_READ, 1,
-            IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero))
+        using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Write, FileShare.Read))
         {
-            if (h.IsInvalid) return -1;
-            using (FileStream fs = new FileStream(h, FileAccess.Read))
-                return fs.Length;
+            fs.Write(content, 0, content.Length);
+            fs.SetLength(content.Length);
         }
     }
 }
 
-// ── Shell icon resolver for arbitrary file types ──
+// -- Icons of files and of items of the shell --
 public static class IconResolver
 {
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes,
+        ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SHGetFileInfo(IntPtr pidl, uint dwFileAttributes,
         ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
     [DllImport("shell32.dll")]
     private static extern int SHGetImageList(int iImageList, ref Guid riid, out IntPtr ppvObj);
@@ -1244,6 +1159,7 @@ public static class IconResolver
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
         public string szTypeName;
     }
+    private const uint SHGFI_PIDL           = 0x000008;
     private const uint SHGFI_ICON           = 0x000100;
     private const uint SHGFI_ICONLOCATION   = 0x001000;
     private const uint SHGFI_LARGEICON      = 0x000000;
@@ -1251,7 +1167,7 @@ public static class IconResolver
     private const uint ASSOCF_NONE          = 0x00000000;
     private const uint ASSOCSTR_DEFAULTICON = 5;
     private const int SHIL_EXTRALARGE = 2;
-    private const int SHIL_JUMBO     = 4;
+    private const int SHIL_JUMBO      = 4;
     private static readonly Guid IID_IImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
     private static string _lastDiagnostic;
     public static string LastDiagnostic { get { return _lastDiagnostic; } }
@@ -1262,22 +1178,15 @@ public static class IconResolver
         if (string.IsNullOrEmpty(raw)) return false;
         string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
         int lastComma = expanded.LastIndexOf(',');
-        if (lastComma > 0)
-        {
-            int idx;
-            if (int.TryParse(expanded.Substring(lastComma + 1).Trim(), out idx))
-            {
-                index = idx;
-                expanded = expanded.Substring(0, lastComma).Trim();
-            }
-        }
-        if (File.Exists(expanded)) { path = expanded; return true; }
-        return false;
+        if (lastComma > 0 && int.TryParse(expanded.Substring(lastComma + 1).Trim(), out index))
+            expanded = expanded.Substring(0, lastComma).Trim();
+        if (!File.Exists(expanded)) return false;
+        path = expanded;
+        return true;
     }
     // Step 1 : SHGetFileInfo SHGFI_ICONLOCATION
     public static string GetIconLocation(string filePath, out int iconIndex)
     {
-        iconIndex = 0;
         SHFILEINFO shfi = new SHFILEINFO();
         IntPtr result = SHGetFileInfo(filePath, 0, ref shfi,
             (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICONLOCATION);
@@ -1312,424 +1221,180 @@ public static class IconResolver
         _lastDiagnostic += " | ParseIconReference failed";
         return null;
     }
-    // Step 3 : Registry HKCR\.ext -> all ProgIDs -> DefaultIcon
+    // A text value of the registry (the default one of a key when name is null), or null
+    private static string ReadText(Microsoft.Win32.RegistryKey root, string subKey, string name)
+    {
+        using (Microsoft.Win32.RegistryKey key = root.OpenSubKey(subKey)) return key == null ? null : key.GetValue(name) as string;
+    }
+    private static void AddOnce(List<string> list, string text)
+    {
+        if (!string.IsNullOrEmpty(text) && !list.Contains(text)) list.Add(text);
+    }
+    // The DefaultIcon of a class of files, as the registry holds it ("path,index"), or null
+    public static string GetClassIcon(string className)
+    {
+        return ReadText(Microsoft.Win32.Registry.ClassesRoot, className + "\\DefaultIcon", null);
+    }
+    // Step 3 : Registry HKCR\.ext -> all ProgIDs -> DefaultIcon. The first primaryCount icons are
+    // those of the extension, of its default ProgID and of the user's choice; the others, those of
+    // the programs offered for it.
     public static string[] GetRegistryDefaultIcons(string extension, out int primaryCount)
     {
+        List<string> primary = new List<string>(), progIds = new List<string>(), icons = new List<string>();
         primaryCount = 0;
-        List<string> results = new List<string>();
-        List<string> diagnosticParts = new List<string>();
-        diagnosticParts.Add("GetRegistryDefaultIcons('" + extension + "')");
         try
         {
-            // Primary : direct DefaultIcon on extension key
-            Microsoft.Win32.RegistryKey directKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(extension + "\\DefaultIcon");
-            if (directKey != null)
-            {
-                try
-                {
-                    string val = directKey.GetValue(null) as string;
-                    if (!string.IsNullOrEmpty(val) && !results.Contains(val))
-                    {
-                        results.Add(val);
-                        diagnosticParts.Add("direct : '" + val + "'");
-                    }
-                }
-                finally { directKey.Close(); }
-            }
-            // Collect all candidate ProgIDs
-            List<string> primaryProgIds = new List<string>();
-            List<string> secondaryProgIds = new List<string>();
-            Microsoft.Win32.RegistryKey extKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(extension);
-            if (extKey != null)
-            {
-                try
-                {
-                    string defaultProgId = extKey.GetValue(null) as string;
-                    if (!string.IsNullOrEmpty(defaultProgId)) primaryProgIds.Add(defaultProgId);
-                    // UserChoice ProgID is primary
-                    try
-                    {
-                        Microsoft.Win32.RegistryKey ucKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
-                            @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" + extension + @"\UserChoice");
-                        if (ucKey != null)
-                        {
-                            try
-                            {
-                                string ucProgId = ucKey.GetValue("ProgId") as string;
-                                if (!string.IsNullOrEmpty(ucProgId) && !primaryProgIds.Contains(ucProgId))
-                                    primaryProgIds.Add(ucProgId);
-                            }
-                            finally { ucKey.Close(); }
-                        }
-                    }
-                    catch { }
-                    // OpenWithProgids are secondary
-                    Microsoft.Win32.RegistryKey owpKey = extKey.OpenSubKey("OpenWithProgids");
-                    if (owpKey != null)
-                    {
-                        try
-                        {
-                            foreach (string name in owpKey.GetValueNames())
-                            {
-                                if (!string.IsNullOrEmpty(name) && !primaryProgIds.Contains(name) && !secondaryProgIds.Contains(name))
-                                    secondaryProgIds.Add(name);
-                            }
-                        }
-                        finally { owpKey.Close(); }
-                    }
-                }
-                finally { extKey.Close(); }
-            }
-            // Conventional ProgID is secondary
-            string conventional = extension.TrimStart('.') + "file";
-            if (!primaryProgIds.Contains(conventional) && !secondaryProgIds.Contains(conventional))
-                secondaryProgIds.Add(conventional);
-            diagnosticParts.Add("primary=[" + string.Join(",", primaryProgIds.ToArray()) + "]");
-            diagnosticParts.Add("secondary=[" + string.Join(",", secondaryProgIds.ToArray()) + "]");
-            // Add primary ProgID DefaultIcons
-            foreach (string progId in primaryProgIds)
-            {
-                Microsoft.Win32.RegistryKey iconKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(progId + "\\DefaultIcon");
-                if (iconKey == null) { diagnosticParts.Add(progId + " : no DefaultIcon"); continue; }
-                try
-                {
-                    string val = iconKey.GetValue(null) as string;
-                    if (!string.IsNullOrEmpty(val) && !results.Contains(val))
-                    {
-                        results.Add(val);
-                        diagnosticParts.Add(progId + " : '" + val + "'");
-                    }
-                    else { diagnosticParts.Add(progId + " : empty or duplicate"); }
-                }
-                finally { iconKey.Close(); }
-            }
-            primaryCount = results.Count;
-            // Add secondary ProgID DefaultIcons
-            foreach (string progId in secondaryProgIds)
-            {
-                Microsoft.Win32.RegistryKey iconKey = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(progId + "\\DefaultIcon");
-                if (iconKey == null) { diagnosticParts.Add(progId + " : no DefaultIcon"); continue; }
-                try
-                {
-                    string val = iconKey.GetValue(null) as string;
-                    if (!string.IsNullOrEmpty(val) && !results.Contains(val))
-                    {
-                        results.Add(val);
-                        diagnosticParts.Add(progId + " : '" + val + "'");
-                    }
-                    else { diagnosticParts.Add(progId + " : empty or duplicate"); }
-                }
-                finally { iconKey.Close(); }
-            }
+            Microsoft.Win32.RegistryKey classes = Microsoft.Win32.Registry.ClassesRoot;
+            AddOnce(primary, extension);
+            AddOnce(primary, ReadText(classes, extension, null));
+            AddOnce(primary, ReadText(Microsoft.Win32.Registry.CurrentUser,
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\" + extension + @"\UserChoice", "ProgId"));
+            foreach (string progId in primary) AddOnce(icons, GetClassIcon(progId));
+            primaryCount = icons.Count;
+            progIds.AddRange(primary);
+            using (Microsoft.Win32.RegistryKey offered = classes.OpenSubKey(extension + "\\OpenWithProgids"))
+                if (offered != null) foreach (string progId in offered.GetValueNames()) AddOnce(progIds, progId);
+            AddOnce(progIds, extension.TrimStart('.') + "file");
+            for (int i = primary.Count; i < progIds.Count; i++) AddOnce(icons, GetClassIcon(progIds[i]));
         }
-        catch (Exception ex) { diagnosticParts.Add("exception : " + ex.Message); }
-        _lastDiagnostic = string.Join(" | ", diagnosticParts.ToArray());
-        return results.ToArray();
+        catch (Exception ex) { progIds.Add("exception : " + ex.Message); }
+        _lastDiagnostic = "GetRegistryDefaultIcons('" + extension + "') : [" + string.Join(", ", progIds.ToArray()) +
+            "], " + primary.Count + " primary -> [" + string.Join(" | ", icons.ToArray()) + "]";
+        return icons.ToArray();
     }
     // Step 4 : High-quality shell bitmap via system image list (jumbo 256x256 or 48x48)
     public static Bitmap ExtractShellIcon(string filePath)
     {
         SHFILEINFO shfi = new SHFILEINFO();
-        IntPtr result = SHGetFileInfo(filePath, 0, ref shfi,
-            (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_SYSICONINDEX);
-        if (result == IntPtr.Zero)
+        uint size = (uint)Marshal.SizeOf(typeof(SHFILEINFO));
+        Bitmap bmp = null;
+        if (SHGetFileInfo(filePath, 0, ref shfi, size, SHGFI_SYSICONINDEX) != IntPtr.Zero) bmp = FromImageList(shfi.iIcon);
+        // Else the basic 32x32
+        if (bmp == null && SHGetFileInfo(filePath, 0, ref shfi, size, SHGFI_ICON | SHGFI_LARGEICON) != IntPtr.Zero) bmp = ToBitmap(shfi.hIcon);
+        _lastDiagnostic = "ExtractShellIcon : " + (bmp == null ? "none" : bmp.Width + "x" + bmp.Height) + ", sysIndex=" + shfi.iIcon;
+        return bmp;
+    }
+    // The icon of an item of the shell, or null
+    public static Bitmap ExtractItemIcon(IntPtr pidl)
+    {
+        SHFILEINFO shfi = new SHFILEINFO();
+        if (pidl == IntPtr.Zero || SHGetFileInfo(pidl, 0, ref shfi, (uint)Marshal.SizeOf(typeof(SHFILEINFO)),
+            SHGFI_PIDL | SHGFI_SYSICONINDEX) == IntPtr.Zero) return null;
+        return FromImageList(shfi.iIcon);
+    }
+    // An icon of the system image list : 256x256, else 48x48. An icon without a large version is
+    // drawn at 48x48 in a corner of the 256x256 one, which is then left aside.
+    private static Bitmap FromImageList(int index)
+    {
+        Bitmap large = FromImageList(SHIL_JUMBO, index);
+        if (large != null && large.Width > 48 && !IsInCorner(large, 48)) return large;
+        Bitmap small = FromImageList(SHIL_EXTRALARGE, index);
+        if (small == null) return large;
+        if (large != null) large.Dispose();
+        return small;
+    }
+    private static Bitmap FromImageList(int listId, int index)
+    {
+        IntPtr imageList; Guid iid = IID_IImageList;
+        if (SHGetImageList(listId, ref iid, out imageList) != 0 || imageList == IntPtr.Zero) return null;
+        // SHGetImageList hands over a reference to the system image list
+        try { return ToBitmap(ImageList_GetIcon(imageList, index, 0)); } finally { Marshal.Release(imageList); }
+    }
+    // The bitmap of an icon handle, which is destroyed
+    private static Bitmap ToBitmap(IntPtr hIcon)
+    {
+        if (hIcon == IntPtr.Zero) return null;
+        try { using (Icon icon = Icon.FromHandle(hIcon)) using (Bitmap bitmap = icon.ToBitmap()) return new Bitmap(bitmap); }
+        finally { DestroyIcon(hIcon); }
+    }
+    // True when everything outside the top left square of that size is transparent
+    private static bool IsInCorner(Bitmap bitmap, int size)
+    {
+        BitmapData data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
         {
-            _lastDiagnostic = "ExtractShellIcon : SHGetFileInfo SYSICONINDEX failed";
-            return null;
-        }
-        int sysIndex = shfi.iIcon;
-        int[] listIds = new int[] { SHIL_JUMBO, SHIL_EXTRALARGE };
-        for (int li = 0; li < listIds.Length; li++)
-        {
-            int listId = listIds[li];
-            IntPtr imageList;
-            Guid iid = IID_IImageList;
-            if (SHGetImageList(listId, ref iid, out imageList) == 0 && imageList != IntPtr.Zero)
+            int[] row = new int[bitmap.Width];
+            for (int y = 0; y < bitmap.Height; y++)
             {
-                // SHGetImageList hands over a reference to the system image list
-                IntPtr hIcon = ImageList_GetIcon(imageList, sysIndex, 0);
-                Marshal.Release(imageList);
-                if (hIcon != IntPtr.Zero)
-                {
-                    Icon ico = Icon.FromHandle(hIcon);
-                    Bitmap bmp;
-                    using (Bitmap tmp = ico.ToBitmap()) { bmp = new Bitmap(tmp); }
-                    ico.Dispose();
-                    DestroyIcon(hIcon);
-                    if (bmp.Width >= 32)
-                    {
-                        _lastDiagnostic = "ExtractShellIcon : " + bmp.Width + "x" + bmp.Height
-                            + " from SHIL_" + (listId == SHIL_JUMBO ? "JUMBO" : "EXTRALARGE")
-                            + " sysIndex=" + sysIndex;
-                        return bmp;
-                    }
-                    bmp.Dispose();
-                }
+                Marshal.Copy(new IntPtr(data.Scan0.ToInt64() + (long)y * data.Stride), row, 0, row.Length);
+                for (int x = y < size ? size : 0; x < row.Length; x++) if ((row[x] & unchecked((int)0xFF000000)) != 0) return false;
             }
+            return true;
         }
-        // Final fallback : basic 32x32
-        result = SHGetFileInfo(filePath, 0, ref shfi,
-            (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_ICON | SHGFI_LARGEICON);
-        if (result != IntPtr.Zero && shfi.hIcon != IntPtr.Zero)
-        {
-            Icon ico = Icon.FromHandle(shfi.hIcon);
-            Bitmap bmp = ico.ToBitmap();
-            ico.Dispose();
-            DestroyIcon(shfi.hIcon);
-            _lastDiagnostic = "ExtractShellIcon : " + bmp.Width + "x" + bmp.Height + " from SHGFI_ICON fallback";
-            return bmp;
-        }
-        _lastDiagnostic = "ExtractShellIcon : all methods failed";
-        return null;
+        finally { bitmap.UnlockBits(data); }
     }
 }
 
-// ── Accept drop including UWP apps shortcuts ──
+// -- Items dropped from the shell (a Store app, a Control Panel item) or named by a shell path --
 public static class ShellDropHelper
 {
     [DllImport("shell32.dll")]
     private static extern IntPtr ILCombine(IntPtr pidl1, IntPtr pidl2);
-    [DllImport("shell32.dll")]
-    private static extern void ILFree(IntPtr pidl);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdnName, out IntPtr ppszName);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SHGetFileInfo(IntPtr pidl, uint dwFileAttributes,
-        ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
-    [DllImport("shell32.dll")]
-    private static extern int SHGetImageList(int iImageList, ref Guid riid, out IntPtr ppvObj);
-    [DllImport("comctl32.dll")]
-    private static extern IntPtr ImageList_GetIcon(IntPtr himl, int i, uint flags);
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(IntPtr hIcon);
-    [DllImport("ole32.dll")]
-    private static extern void CoTaskMemFree(IntPtr pv);
 
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct SHFILEINFO
+    // A copy of the ID list at an offset, freed by the caller; zero when it is not whole
+    private static IntPtr CopyIdList(byte[] data, int offset)
     {
-        public IntPtr hIcon;
-        public int iIcon;
-        public uint dwAttributes;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szDisplayName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string szTypeName;
-    }
-
-    private const uint SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
-    private const uint SIGDN_NORMALDISPLAY          = 0x00000000;
-    private const uint SHGFI_PIDL         = 0x000000008;
-    private const uint SHGFI_SYSICONINDEX = 0x000004000;
-    private const int SHIL_JUMBO      = 4;
-    private const int SHIL_EXTRALARGE = 2;
-    private static readonly Guid IID_IImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
-
-    // Walk ITEMIDLIST chain to compute total byte size including terminator
-    private static int GetPidlByteSize(byte[] data, int offset)
-    {
-        int pos = offset;
-        while (pos + 2 <= data.Length)
+        for (int end = offset; end >= 0 && end <= data.Length - 2; end += BitConverter.ToUInt16(data, end))
         {
-            ushort cb = BitConverter.ToUInt16(data, pos);
-            if (cb == 0) return (pos - offset) + 2;
-            pos += cb;
-        }
-        return pos - offset;
-    }
-
-    // Parse CIDA structure into an array of absolute PIDLs (caller must free each with ILFree)
-    private static IntPtr[] ParseCida(byte[] cidaBytes, out int count)
-    {
-        count = 0;
-        if (cidaBytes == null || cidaBytes.Length < 8) return null;
-        count = (int)BitConverter.ToUInt32(cidaBytes, 0);
-        if (count == 0) return null;
-        int parentOffset = (int)BitConverter.ToUInt32(cidaBytes, 4);
-        int parentSize = GetPidlByteSize(cidaBytes, parentOffset);
-        IntPtr[] results = new IntPtr[count];
-        for (int i = 0; i < count; i++)
-        {
-            int childOffset = (int)BitConverter.ToUInt32(cidaBytes, 8 + i * 4);
-            int childSize = GetPidlByteSize(cidaBytes, childOffset);
-            IntPtr parentPidl = Marshal.AllocHGlobal(parentSize);
-            Marshal.Copy(cidaBytes, parentOffset, parentPidl, parentSize);
-            IntPtr childPidl = Marshal.AllocHGlobal(childSize);
-            Marshal.Copy(cidaBytes, childOffset, childPidl, childSize);
-            results[i] = ILCombine(parentPidl, childPidl);
-            Marshal.FreeHGlobal(parentPidl);
-            Marshal.FreeHGlobal(childPidl);
-        }
-        return results;
-    }
-
-    // Extract highest-quality icon from a PIDL via system image list
-    private static Bitmap ExtractIconFromPidl(IntPtr pidl)
-    {
-        if (pidl == IntPtr.Zero) return null;
-        SHFILEINFO shfi = new SHFILEINFO();
-        IntPtr res = SHGetFileInfo(pidl, 0, ref shfi,
-            (uint)Marshal.SizeOf(typeof(SHFILEINFO)), SHGFI_PIDL | SHGFI_SYSICONINDEX);
-        if (res == IntPtr.Zero) return null;
-        int[] listIds = { SHIL_JUMBO, SHIL_EXTRALARGE };
-        for (int li = 0; li < listIds.Length; li++)
-        {
-            IntPtr imageList;
-            Guid iid = IID_IImageList;
-            if (SHGetImageList(listIds[li], ref iid, out imageList) == 0 && imageList != IntPtr.Zero)
-            {
-                IntPtr hIcon = ImageList_GetIcon(imageList, shfi.iIcon, 0);
-                Marshal.Release(imageList);
-                if (hIcon != IntPtr.Zero)
-                {
-                    Icon ico = Icon.FromHandle(hIcon);
-                    Bitmap raw = ico.ToBitmap();
-                    ico.Dispose();
-                    DestroyIcon(hIcon);
-                    Bitmap result = new Bitmap(raw.Width, raw.Height, PixelFormat.Format32bppArgb);
-                    using (Graphics g = Graphics.FromImage(result))
-                    {
-                        g.Clear(Color.Transparent);
-                        g.DrawImage(raw, 0, 0, raw.Width, raw.Height);
-                    }
-                    raw.Dispose();
-                    if (result.Width >= 32) return result;
-                    result.Dispose();
-                }
-            }
-        }
-        return null;
-    }
-
-    // Resolve SIGDN name from the first shell item in the CIDA
-    private static string ResolveFirstName(byte[] cidaBytes, uint sigdn)
-    {
-        int count;
-        IntPtr[] pidls = ParseCida(cidaBytes, out count);
-        if (pidls == null) return null;
-        string result = null;
-        for (int i = 0; i < count; i++)
-        {
-            if (pidls[i] == IntPtr.Zero) continue;
-            if (result == null)
-            {
-                IntPtr pszName;
-                if (SHGetNameFromIDList(pidls[i], sigdn, out pszName) == 0 && pszName != IntPtr.Zero)
-                {
-                    result = Marshal.PtrToStringUni(pszName);
-                    CoTaskMemFree(pszName);
-                }
-            }
-            ILFree(pidls[i]);
-        }
-        return result;
-    }
-
-    // Resolve absolute parsing name (e.g. "shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
-    public static string ResolvePath(byte[] cidaBytes)
-    {
-        return ResolveFirstName(cidaBytes, SIGDN_DESKTOPABSOLUTEPARSING);
-    }
-
-    // Resolve user-friendly display name (e.g. "Calculator")
-    public static string ResolveDisplayName(byte[] cidaBytes)
-    {
-        return ResolveFirstName(cidaBytes, SIGDN_NORMALDISPLAY);
-    }
-
-    // Extract highest-quality icon bitmap from the first shell item in a CIDA
-    public static Bitmap ExtractIconFromCida(byte[] cidaBytes)
-    {
-        int count;
-        IntPtr[] pidls = ParseCida(cidaBytes, out count);
-        if (pidls == null) return null;
-        Bitmap result = null;
-        for (int i = 0; i < count; i++)
-        {
-            if (pidls[i] == IntPtr.Zero) continue;
-            if (result == null) result = ExtractIconFromPidl(pidls[i]);
-            ILFree(pidls[i]);
-        }
-        return result;
-    }
-
-    // Extract highest-quality icon from a shell path string (shell:AppsFolder\..., ::{CLSID}, etc.)
-    [DllImport("shell32.dll")]
-    private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr ILCreateFromPathW(string pszPath);
-
-    private static IntPtr ResolveShellPath(string shellPath)
-    {
-        string[] candidates = new string[] {
-            shellPath,
-            "::" + shellPath,
-            "shell:::" + shellPath
-        };
-        for (int i = 0; i < candidates.Length; i++)
-        {
-            uint sfgao;
-            IntPtr pidl;
-            int hr = SHParseDisplayName(candidates[i], IntPtr.Zero, out pidl, 0, out sfgao);
-            if (hr == 0 && pidl != IntPtr.Zero) return pidl;
-        }
-        if (shellPath.Length > 38 && shellPath[0] == '{')
-        {
-            int closeBrace = shellPath.IndexOf('}');
-            if (closeBrace == 37)
-            {
-                string guidStr = shellPath.Substring(0, 38);
-                Guid folderId;
-                try { folderId = new Guid(guidStr); } catch { return IntPtr.Zero; }
-                IntPtr ppszPath;
-                int hr = SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out ppszPath);
-                if (hr == 0 && ppszPath != IntPtr.Zero)
-                {
-                    string folderPath = Marshal.PtrToStringUni(ppszPath);
-                    CoTaskMemFree(ppszPath);
-                    string remainder = shellPath.Substring(38).TrimStart('\\');
-                    string fullPath = string.IsNullOrEmpty(remainder)
-                        ? folderPath
-                        : System.IO.Path.Combine(folderPath, remainder);
-                    IntPtr pidl2 = ILCreateFromPathW(fullPath);
-                    if (pidl2 != IntPtr.Zero) return pidl2;
-                    uint sfgao2;
-                    hr = SHParseDisplayName(fullPath, IntPtr.Zero, out pidl2, 0, out sfgao2);
-                    if (hr == 0 && pidl2 != IntPtr.Zero) return pidl2;
-                }
-            }
+            if (BitConverter.ToUInt16(data, end) != 0) continue;
+            IntPtr pidl = Marshal.AllocCoTaskMem(end + 2 - offset);
+            Marshal.Copy(data, offset, pidl, end + 2 - offset);
+            return pidl;
         }
         return IntPtr.Zero;
     }
-
+    // ID list of the first item of a drop ("Shell IDList Array" : a count, the offset of the ID list
+    // of the folder, then those of its items, relative to it), freed by the caller
+    private static IntPtr GetFirstItem(byte[] cidaBytes)
+    {
+        if (cidaBytes == null || cidaBytes.Length < 12 || BitConverter.ToInt32(cidaBytes, 0) < 1) return IntPtr.Zero;
+        IntPtr folder = CopyIdList(cidaBytes, BitConverter.ToInt32(cidaBytes, 4));
+        IntPtr item = CopyIdList(cidaBytes, BitConverter.ToInt32(cidaBytes, 8));
+        try { return folder == IntPtr.Zero || item == IntPtr.Zero ? IntPtr.Zero : ILCombine(folder, item); }
+        finally { Marshal.FreeCoTaskMem(folder); Marshal.FreeCoTaskMem(item); }
+    }
+    // Shell path of the item dropped ("shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    public static string ResolvePath(byte[] cidaBytes)
+    {
+        IntPtr pidl = GetFirstItem(cidaBytes);
+        try { return ShortcutHelper.GetShellPath(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
+    }
+    // Name the shell shows for it ("Calculator")
+    public static string ResolveDisplayName(byte[] cidaBytes)
+    {
+        IntPtr pidl = GetFirstItem(cidaBytes);
+        try { return ShortcutHelper.GetShownName(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
+    }
+    public static Bitmap ExtractIconFromCida(byte[] cidaBytes)
+    {
+        IntPtr pidl = GetFirstItem(cidaBytes);
+        try { return IconResolver.ExtractItemIcon(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
+    }
     public static Bitmap ExtractIconFromShellPath(string shellPath)
     {
-        IntPtr pidl = ResolveShellPath(shellPath);
-        if (pidl == IntPtr.Zero) return null;
-        try
-        {
-            return ExtractIconFromPidl(pidl);
-        }
-        finally { ILFree(pidl); }
+        IntPtr pidl = ShortcutHelper.ParseShellPath(shellPath);
+        try { return IconResolver.ExtractItemIcon(pidl); } finally { Marshal.FreeCoTaskMem(pidl); }
     }
 }
 
-// ════ TASKBAR PIN ════
+// ==== TASKBAR PIN ====
 
 public static class TaskbarPinHelper
 {
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr ILCreateFromPathW(string pszPath);
     [DllImport("shell32.dll")]
-    private static extern void ILFree(IntPtr pidl);
+    private static extern IntPtr ILFindChild(IntPtr parent, IntPtr child);
     [DllImport("shell32.dll")]
-    private static extern IntPtr ILFindLastID(IntPtr pidl);
+    private static extern uint ILGetSize(IntPtr pidl);
+    [DllImport("shell32.dll")]
+    private static extern int SHGetKnownFolderPath(ref Guid rfid, uint dwFlags, IntPtr hToken, out IntPtr ppszPath);
     [DllImport("shell32.dll")]
     private static extern IntPtr ILCombine(IntPtr pidl1, IntPtr pidl2);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHCreateItemFromParsingName(string pszPath, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+    [DllImport("shell32.dll")]
+    private static extern int SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, out IntPtr ppv);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern bool SHGetPathFromIDListW(IntPtr pidl, StringBuilder pszPath);
     [DllImport("shell32.dll")]
@@ -1738,12 +1403,14 @@ public static class TaskbarPinHelper
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
     [DllImport("ole32.dll")]
     private static extern int CoCreateInstance(ref Guid rclsid, IntPtr pUnk, uint ctx, ref Guid riid, out IntPtr ppv);
+    [DllImport("ole32.dll")]
+    private static extern int CreateStreamOnHGlobal(IntPtr memory, bool deleteOnRelease, out IntPtr stream);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
     [DllImport("user32.dll")]
-    private static extern IntPtr PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateMutexExW(IntPtr lpMutexAttributes, string lpName, uint dwFlags, uint dwDesiredAccess);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -1752,76 +1419,82 @@ public static class TaskbarPinHelper
     private static extern bool ReleaseMutex(IntPtr hMutex);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int FnGetAppIDForShortcut(IntPtr p, IntPtr psi, out IntPtr appId);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint FnRelease(IntPtr p);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize,
+        byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
 
+    // Methods of COM objects, called through their place in the object's table
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate uint FnRelease(IntPtr p);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnQueryInterface(IntPtr p, ref Guid iid, out IntPtr result);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnLoadFile(IntPtr p, IntPtr name, uint mode);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnSetIDList(IntPtr p, IntPtr pidl);
-    private static readonly Guid CLSID_ShellLink = new Guid("00021401-0000-0000-C000-000000000046");
-    private static readonly Guid IID_IShellLinkW = new Guid("000214F9-0000-0000-C000-000000000046");
-    private static readonly Guid IID_IPersistFile = new Guid("0000010B-0000-0000-C000-000000000046");
-    private static T Vtbl<T>(IntPtr table, int slot) where T : class {
-        return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, slot * IntPtr.Size), typeof(T));
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnGetAppIDForShortcut(IntPtr p, IntPtr psi, out IntPtr appId);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnGetPropertyText(IntPtr p, ref PropertyKey key, out IntPtr text);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnGetFlags(IntPtr p, out uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnSetFlags(IntPtr p, uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnPersistStreamSave(IntPtr p, IntPtr stream, int clearDirty);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnStreamSeek(IntPtr p, long offset, uint origin, out long position);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnStreamRead(IntPtr p, [Out] byte[] data, uint count, out uint read);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnEnumPins(IntPtr p, out IntPtr pins);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int FnEnumNext(IntPtr p, uint count, out IntPtr child, out uint fetched);
+    [StructLayout(LayoutKind.Sequential)] private struct PropertyKey { public Guid FormatId; public uint PropertyId; }
+    private static readonly Guid CLSID_ShellLink        = new Guid("00021401-0000-0000-C000-000000000046");
+    private static readonly Guid IID_IShellLinkW        = new Guid("000214F9-0000-0000-C000-000000000046");
+    private static readonly Guid IID_IShellLinkDataList = new Guid("45E2B4AE-B1C3-11D0-B92F-00A0C90312E1");
+    private static readonly Guid IID_IPersistStream     = new Guid("00000109-0000-0000-C000-000000000046");
+    private static readonly Guid IID_IShellItem         = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+    private static readonly Guid IID_IShellItem2        = new Guid("7E9FB0D3-919F-4307-AB2E-9B1860310C93");
+    private static readonly Guid CLSID_AppResolver      = new Guid("660B90C8-73A9-4B58-8CAE-355B7F55341B");
+    private static readonly Guid[] IID_AppResolvers     = { new Guid("DE25675A-72DE-44B4-9373-05170450C140"), new Guid("46A6EEFF-908E-4DC6-92A6-64BE9177B41C") };
+    private static readonly Guid CLSID_TaskbandPin      = new Guid("90AA3A4E-1CBA-4233-B8BB-535773D48449");
+    private static readonly Guid IID_IPinnedList3       = new Guid("0DD79AE2-D156-45D4-9EEB-3B549769E940");
+
+    private static T Slot<T>(IntPtr comObject, int slot) where T : class
+    {
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(comObject), slot * IntPtr.Size), typeof(T));
     }
-    delegate T StaFunc<T>();
-    static T RunOnSTA<T>(StaFunc<T> fn) {
-        if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA) return fn();
-        T result = default(T);
-        Exception error = null;
-        System.Threading.Thread staThread = new System.Threading.Thread(delegate() {
-            try { result = fn(); }
-            catch (Exception ex) { error = ex; }
-        });
-        staThread.SetApartmentState(System.Threading.ApartmentState.STA);
-        staThread.Start();
-        staThread.Join();
-        if (error != null) throw new InvalidOperationException("Shell operation failed.", error);
-        return result;
+    private static void Release(params IntPtr[] comObjects)
+    {
+        foreach (IntPtr comObject in comObjects) if (comObject != IntPtr.Zero) Slot<FnRelease>(comObject, 2)(comObject);
+    }
+    private static void RequireSuccess(int hr) { if (hr < 0) Marshal.ThrowExceptionForHR(hr); }
+    private static string TakeText(IntPtr text)
+    {
+        try { return Marshal.PtrToStringUni(text) ?? ""; } finally { Marshal.FreeCoTaskMem(text); }
     }
 
-    // Extension block : [cb][version][signature][data][offset of the first block], cb counting that last WORD.
-    private static bool IsBlock(byte[] item, int pos, int cb)
+    // -- Items of the pin list --
+    // Extension blocks end an item : [size][version][signature][data][offset of the first block], the
+    // size counting that last WORD. The AppID of a pin is in a BEEF001D block, its data being [2][AppID\0].
+    private static bool IsBlock(byte[] item, int pos)
     {
-        if (pos + 8 > cb) return false;
+        if (pos + 8 > item.Length) return false;
         int size = BitConverter.ToUInt16(item, pos);
-        return size >= 8 && pos + size <= cb && BitConverter.ToUInt16(item, pos + 6) == 0xBEEF;
+        return size >= 8 && pos + size <= item.Length && BitConverter.ToUInt16(item, pos + 6) == 0xBEEF;
     }
-
-    private static int FirstBlock(byte[] item, int cb)
+    // Offset of the first block when the blocks run exactly to the end of the item, else 0
+    private static int FirstBlock(byte[] item)
     {
-        if (cb < 12) return 0;
-        int first = BitConverter.ToUInt16(item, cb - 2);
-        if (first < 4 || first >= cb) return 0;
-        int pos = first;
-        while (pos < cb && IsBlock(item, pos, cb)) pos += BitConverter.ToUInt16(item, pos);
-        return pos == cb ? first : 0;
+        if (item.Length < 12) return 0;
+        int first = BitConverter.ToUInt16(item, item.Length - 2), pos = first;
+        if (first < 4 || first >= item.Length) return 0;
+        while (pos < item.Length && IsBlock(item, pos)) pos += BitConverter.ToUInt16(item, pos);
+        return pos == item.Length ? first : 0;
     }
-
+    // Offset of the first block with this signature, or -1
+    private static int FindBlock(byte[] item, uint signature)
+    {
+        int first = FirstBlock(item);
+        for (int pos = first; first != 0 && pos < item.Length; pos += BitConverter.ToUInt16(item, pos))
+            if (BitConverter.ToUInt32(item, pos + 4) == signature) return pos;
+        return -1;
+    }
     private static void Put16(byte[] data, int pos, int value) { data[pos] = (byte)value; data[pos + 1] = (byte)(value >> 8); }
-
-    private static byte[] InjectBeef001D(byte[] item, string appId)
-    {
-        int cb = BitConverter.ToUInt16(item, 0);
-        if (cb < 4 || cb > item.Length) return null;
-        byte[] nameBytes = Encoding.Unicode.GetBytes(appId + "\0");
-        int blockCb = 12 + nameBytes.Length, newCb = cb + blockCb, first = FirstBlock(item, cb);
-        if (first == 0) first = cb;
-        if (newCb > 0xFFFF) return null;
-        byte[] result = new byte[newCb];
-        Array.Copy(item, 0, result, 0, cb);
-        Put16(result, cb, blockCb);
-        Array.Copy(BitConverter.GetBytes(0xBEEF001Du), 0, result, cb + 4, 4);
-        Put16(result, cb + 8, 2);
-        Array.Copy(nameBytes, 0, result, cb + 10, nameBytes.Length);
-        Put16(result, newCb - 2, first);
-        Put16(result, 0, newCb);
-        return result;
-    }
-
-    // The item with its extension blocks back in one chain; null when the chain is whole.
+    // The item with its extension blocks back in one chain (an offset written outside its block goes
+    // back into it, a block repeated byte for byte is kept once); null when the chain is whole, or in
+    // a form unknown here.
     private static byte[] RepairItem(byte[] item)
     {
         int cb = item.Length;
@@ -1833,8 +1506,8 @@ public static class TaskbarPinHelper
         int pos = first;
         while (pos < cb)
         {
-            if (IsBlock(item, pos, cb)) { starts.Add(pos); sizes.Add(BitConverter.ToUInt16(item, pos)); pos += BitConverter.ToUInt16(item, pos); }
-            else if (starts.Count > 0 && pos + 2 <= cb && BitConverter.ToUInt16(item, pos) == first && (pos + 2 == cb || IsBlock(item, pos + 2, cb))) { sizes[sizes.Count - 1] += 2; pos += 2; changed = true; }
+            if (IsBlock(item, pos)) { starts.Add(pos); sizes.Add(BitConverter.ToUInt16(item, pos)); pos += BitConverter.ToUInt16(item, pos); }
+            else if (starts.Count > 0 && pos + 2 <= cb && BitConverter.ToUInt16(item, pos) == first && (pos + 2 == cb || IsBlock(item, pos + 2))) { sizes[sizes.Count - 1] += 2; pos += 2; changed = true; }
             else return null;
         }
         if (!changed) return null;
@@ -1855,36 +1528,38 @@ public static class TaskbarPinHelper
         Put16(result, 0, result.Length);
         return result;
     }
-
-    private static byte[] WithoutBlock(byte[] item, uint signature)
+    private static string ItemAppId(byte[] item)
     {
-        int cb = item.Length, first = FirstBlock(item, cb);
-        if (first == 0) return item;
+        int pos = FindBlock(item, 0xBEEF001D);
+        if (pos < 0) return "";
+        int end = pos + BitConverter.ToUInt16(item, pos), stop = pos + 10;
+        while (stop + 1 < end && (item[stop] != 0 || item[stop + 1] != 0)) stop += 2;
+        return stop > end ? "" : Encoding.Unicode.GetString(item, pos + 10, stop - pos - 10);
+    }
+    // The item holding this AppID in place of the one it had
+    private static byte[] WithAppId(byte[] item, string appId)
+    {
+        int first = FirstBlock(item);
         MemoryStream ms = new MemoryStream();
-        ms.Write(item, 0, first);
-        for (int pos = first; pos < cb; pos += BitConverter.ToUInt16(item, pos))
-        {
-            if (BitConverter.ToUInt32(item, pos + 4) != signature) ms.Write(item, pos, BitConverter.ToUInt16(item, pos));
-        }
+        ms.Write(item, 0, first == 0 ? item.Length : first);
+        for (int pos = first; first != 0 && pos < item.Length; pos += BitConverter.ToUInt16(item, pos))
+            if (BitConverter.ToUInt32(item, pos + 4) != 0xBEEF001D) ms.Write(item, pos, BitConverter.ToUInt16(item, pos));
+        if (first == 0) first = item.Length;
+        byte[] text = Encoding.Unicode.GetBytes(appId + "\0"), block = new byte[12 + text.Length];
+        Put16(block, 0, block.Length);
+        Array.Copy(BitConverter.GetBytes(0xBEEF001Du), 0, block, 4, 4);
+        Put16(block, 8, 2);
+        Array.Copy(text, 0, block, 10, text.Length);
+        Put16(block, block.Length - 2, first);
+        ms.Write(block, 0, block.Length);
+        if (ms.Length > 0xFFFF) throw new InvalidOperationException("The AppID is too long.");
         byte[] result = ms.ToArray();
         Put16(result, 0, result.Length);
         return result;
     }
 
-    private static string ItemAppId(byte[] item)
-    {
-        int cb = item.Length, first = FirstBlock(item, cb);
-        for (int pos = first; first != 0 && pos < cb; pos += BitConverter.ToUInt16(item, pos))
-        {
-            int end = pos + BitConverter.ToUInt16(item, pos);
-            if (BitConverter.ToUInt32(item, pos + 4) != 0xBEEF001D || end < pos + 12) continue;
-            int stop = pos + 10;
-            while (stop + 1 < end && (item[stop] != 0 || item[stop + 1] != 0)) stop += 2;
-            return Encoding.Unicode.GetString(item, pos + 10, stop - pos - 10);
-        }
-        return "";
-    }
-
+    // -- Entries of the pin list --
+    // [root folder : 0, the desktop, or a CSIDL][uint32 size][ID list relative to it]
     private static int LastItemOffset(byte[] entry)
     {
         int pos = 5, last = 0;
@@ -1897,580 +1572,370 @@ public static class TaskbarPinHelper
         }
         return last;
     }
-
-    private static byte[] LastItem(byte[] entry, int last)
+    // The last item of an entry, its extension blocks repaired when needed; null when there is none
+    private static byte[] LastItem(byte[] entry, out bool repaired)
     {
+        int last = LastItemOffset(entry);
+        repaired = false;
+        if (last == 0) return null;
         byte[] item = new byte[BitConverter.ToUInt16(entry, last)];
         Array.Copy(entry, last, item, 0, item.Length);
-        return item;
+        byte[] repairedItem = RepairItem(item);
+        repaired = repairedItem != null;
+        return repaired ? repairedItem : item;
     }
-
-    private static byte[] WithLastItem(byte[] entry, int last, byte[] item)
+    private static byte[] WithLastItem(byte[] entry, byte[] item)
     {
-        int pidlSize = (last - 5) + item.Length + 2;
-        byte[] result = new byte[5 + pidlSize];
+        int last = LastItemOffset(entry);
+        byte[] result = new byte[last + item.Length + 2];
         Array.Copy(entry, 0, result, 0, last);
-        Array.Copy(BitConverter.GetBytes((uint)pidlSize), 0, result, 1, 4);
+        Array.Copy(BitConverter.GetBytes((uint)(result.Length - 5)), 0, result, 1, 4);
         Array.Copy(item, 0, result, last, item.Length);
         return result;
     }
-
     public static string GetEntryAppId(byte[] entry)
     {
-        int last = LastItemOffset(entry);
-        if (last == 0) return "";
-        byte[] item = LastItem(entry, last);
-        byte[] repaired = RepairItem(item);
-        return ItemAppId(repaired != null ? repaired : item);
+        bool repaired;
+        byte[] item = LastItem(entry, out repaired);
+        return item == null ? "" : ItemAppId(item);
     }
-
-    // The entry repaired and holding appId; null when unchanged.
+    // True for an entry Windows keeps for a pin it took off
+    public static bool IsRetiredEntry(byte[] entry)
+    {
+        bool repaired;
+        byte[] item = LastItem(entry, out repaired);
+        return item != null && FindBlock(item, 0xBEEF002C) >= 0;
+    }
+    // The entry repaired and holding appId; null when it needs no change
     public static byte[] FixEntry(byte[] entry, string appId)
     {
-        int last = LastItemOffset(entry);
-        if (last == 0) return null;
-        byte[] item = LastItem(entry, last);
-        bool changed = false;
-        byte[] repaired = RepairItem(item);
-        if (repaired != null) { item = repaired; changed = true; }
-        if (!string.IsNullOrEmpty(appId) && !string.Equals(ItemAppId(item), appId, StringComparison.OrdinalIgnoreCase))
-        {
-            byte[] injected = InjectBeef001D(WithoutBlock(item, 0xBEEF001D), appId);
-            if (injected != null) { item = injected; changed = true; }
-        }
-        return changed ? WithLastItem(entry, last, item) : null;
+        bool changed;
+        byte[] item = LastItem(entry, out changed);
+        if (item == null) return null;
+        if (!string.IsNullOrEmpty(appId) && !string.Equals(ItemAppId(item), appId, StringComparison.OrdinalIgnoreCase)) { item = WithAppId(item, appId); changed = true; }
+        return changed ? WithLastItem(entry, item) : null;
     }
-
+    // ID list of the item an entry points to, freed by the caller; zero when the entry is malformed
+    private static IntPtr EntryIdList(byte[] entry)
+    {
+        IntPtr pidl = Marshal.AllocCoTaskMem(entry.Length - 5), root = IntPtr.Zero;
+        Marshal.Copy(entry, 5, pidl, entry.Length - 5);
+        if (entry[0] == 0) return pidl;
+        try { return SHGetSpecialFolderLocation(IntPtr.Zero, entry[0], out root) == 0 ? ILCombine(root, pidl) : IntPtr.Zero; }
+        finally { Marshal.FreeCoTaskMem(pidl); Marshal.FreeCoTaskMem(root); }
+    }
+    // File an entry points to, "" when it is none
     public static string GetEntryPath(byte[] entry)
     {
-        if (entry == null || entry.Length < 7) return "";
-        int size = (int)BitConverter.ToUInt32(entry, 1);
-        if (size < 2 || 5 + size > entry.Length) return "";
-        IntPtr pidl = Marshal.AllocCoTaskMem(size + 2), root = IntPtr.Zero, full = IntPtr.Zero;
+        IntPtr pidl = EntryIdList(entry);
         try
         {
-            Marshal.Copy(entry, 5, pidl, size);
-            Marshal.WriteInt16(pidl, size, 0);
-            IntPtr absolute = pidl;
-            if (entry[0] != 0)
-            {
-                if (SHGetSpecialFolderLocation(IntPtr.Zero, entry[0], out root) != 0) return "";
-                full = ILCombine(root, pidl);
-                if (full == IntPtr.Zero) return "";
-                absolute = full;
-            }
             StringBuilder path = new StringBuilder(1024);
-            return SHGetPathFromIDListW(absolute, path) ? path.ToString() : "";
+            return pidl != IntPtr.Zero && SHGetPathFromIDListW(pidl, path) ? path.ToString() : "";
         }
-        finally
-        {
-            Marshal.FreeCoTaskMem(pidl);
-            if (root != IntPtr.Zero) ILFree(root);
-            if (full != IntPtr.Zero) ILFree(full);
-        }
+        finally { Marshal.FreeCoTaskMem(pidl); }
     }
-
-    static System.Collections.Generic.List<byte[]> SplitFavorites(byte[] blob) {
-        System.Collections.Generic.List<byte[]> entries = new System.Collections.Generic.List<byte[]>();
-        if (blob == null || blob.Length == 0) return entries;
-        int pos = 0;
-        while (pos < blob.Length && blob[pos] != 0xFF) {
-            if (pos + 5 > blob.Length) throw new InvalidOperationException("Truncated Favorites entry.");
-            uint size = BitConverter.ToUInt32(blob, pos + 1);
-            if (size < 2 || size > (long)blob.Length - pos - 5)
-                throw new InvalidOperationException("Invalid Favorites entry size.");
-            int total = 5 + (int)size;
-            int item = pos + 5, end = pos + total;
-            while (item + 2 <= end && BitConverter.ToUInt16(blob, item) != 0) {
-                int cb = BitConverter.ToUInt16(blob, item);
-                if (cb < 2 || cb > end - item) throw new InvalidOperationException("Invalid Favorites PIDL.");
-                item += cb;
+    // Entry of a pinned shortcut, as Windows writes it : the User Pinned folder of whoever reads the
+    // list, then the path from it; the full path for a shortcut kept elsewhere
+    public static byte[] CreateEntry(string lnkPath, string appId)
+    {
+        Guid folderId = new Guid("9E3995AB-1F9C-4F13-B827-48B24B6C7174");   // FOLDERID_UserPinned
+        IntPtr folderPath, folder = IntPtr.Zero, shortcut = ILCreateFromPathW(lnkPath), child = IntPtr.Zero;
+        if (shortcut == IntPtr.Zero) throw new InvalidOperationException("The shell gives no item for the pinned shortcut.");
+        try
+        {
+            if (SHGetKnownFolderPath(ref folderId, 0, IntPtr.Zero, out folderPath) == 0) folder = ILCreateFromPathW(TakeText(folderPath));
+            if (folder != IntPtr.Zero) child = ILFindChild(folder, shortcut);
+            byte[] root = new byte[child == IntPtr.Zero ? 0 : 20];
+            if (root.Length > 0)
+            {
+                Put16(root, 0, root.Length);
+                Put16(root, 2, 0x801F);
+                Array.Copy(new Guid("1F3427C8-5C10-4210-AA03-2EE45287D668").ToByteArray(), 0, root, 4, 16);
             }
-            if (item + 2 != end || BitConverter.ToUInt16(blob, item) != 0)
-                throw new InvalidOperationException("Invalid Favorites PIDL terminator.");
-            byte[] entry = new byte[total];
-            Array.Copy(blob, pos, entry, 0, total);
-            entries.Add(entry);
-            pos += total;
+            else child = shortcut;
+            int childSize = (int)ILGetSize(child);
+            byte[] entry = new byte[5 + root.Length + childSize];
+            Array.Copy(BitConverter.GetBytes((uint)(root.Length + childSize)), 0, entry, 1, 4);
+            Array.Copy(root, 0, entry, 5, root.Length);
+            Marshal.Copy(child, entry, 5 + root.Length, childSize);
+            return FixEntry(entry, appId) ?? entry;
         }
-        if (pos != blob.Length - 1 || blob[pos] != 0xFF)
-            throw new InvalidOperationException("Invalid Favorites list terminator.");
-        return entries;
+        finally { Marshal.FreeCoTaskMem(folder); Marshal.FreeCoTaskMem(shortcut); }
     }
-
-    private static byte[] JoinFavorites(List<byte[]> entries)
+    // Record of an entry, as Windows makes it : [uint32 size][a link to the pinned item itself, serialized]
+    public static byte[] CreateRecord(byte[] entry)
     {
-        MemoryStream ms = new MemoryStream();
-        foreach (byte[] entry in entries) ms.Write(entry, 0, entry.Length);
-        ms.WriteByte(0xFF);
-        return ms.ToArray();
-    }
-
-    public static int CountEntries(byte[] blob) { return SplitFavorites(blob).Count; }
-
-    public static byte[] GetEntry(byte[] blob, int index)
-    {
-        List<byte[]> entries = SplitFavorites(blob);
-        return index >= 0 && index < entries.Count ? entries[index] : null;
-    }
-
-    public static byte[] ReplaceEntry(byte[] blob, int index, byte[] entry)
-    {
-        List<byte[]> entries = SplitFavorites(blob);
-        entries[index] = entry;
-        return JoinFavorites(entries);
-    }
-
-    public static byte[] AppendEntry(byte[] blob, byte[] entry)
-    {
-        List<byte[]> entries = SplitFavorites(blob);
-        entries.Add(entry);
-        return JoinFavorites(entries);
-    }
-
-    public static int FindEntryByAppId(byte[] blob, string appId) {
-        if (string.IsNullOrEmpty(appId)) return -1;
-        List<byte[]> entries = SplitFavorites(blob);
-        int retired = -1;
-        for (int i = 0; i < entries.Count; i++) {
-            if (!string.Equals(GetEntryAppId(entries[i]), appId, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!IsRetiredEntry(entries[i])) return i;
-            if (retired < 0) retired = i;
-        }
-        return retired;
-    }
-
-    // Same path, else same file name; an active entry before a retired one (BEEF002C).
-    public static int FindEntryByPath(byte[] blob, string lnkPath)
-    {
-        List<byte[]> entries = SplitFavorites(blob);
-        string fileName = Path.GetFileName(lnkPath);
-        int bestIndex = -1, bestRank = 4;
-        for (int i = 0; i < entries.Count; i++)
+        IntPtr pidl = EntryIdList(entry), link = IntPtr.Zero, dataList = IntPtr.Zero, persist = IntPtr.Zero, stream = IntPtr.Zero;
+        if (pidl == IntPtr.Zero) throw new InvalidOperationException("The pin list holds a malformed entry.");
+        try
         {
-            string entryPath = GetEntryPath(entries[i]);
-            int rank;
-            if (string.Equals(entryPath, lnkPath, StringComparison.OrdinalIgnoreCase)) rank = 0;
-            else if (entryPath.Length > 0 && string.Equals(Path.GetFileName(entryPath), fileName, StringComparison.OrdinalIgnoreCase)) rank = 1;
-            else continue;
-            if (IsRetiredEntry(entries[i])) rank += 2;
-            if (rank < bestRank) { bestIndex = i; bestRank = rank; }
-        }
-        return bestIndex;
-    }
-
-    static System.Collections.Generic.List<byte[]> SplitResolve(byte[] blob) {
-        System.Collections.Generic.List<byte[]> records = new System.Collections.Generic.List<byte[]>();
-        int pos = 0;
-        while (blob != null && pos < blob.Length) {
-            if (pos + 4 > blob.Length) throw new InvalidOperationException("Truncated FavoritesResolve record.");
-            uint linkSize = BitConverter.ToUInt32(blob, pos);
-            if (linkSize > (long)blob.Length - pos - 4)
-                throw new InvalidOperationException("Invalid FavoritesResolve record size.");
-            byte[] record = new byte[4 + (int)linkSize];
-            Array.Copy(blob, pos, record, 0, record.Length);
-            records.Add(record);
-            pos += record.Length;
-        }
-        return records;
-    }
-    static byte[] JoinResolve(List<byte[]> records) {
-        MemoryStream stream = new MemoryStream();
-        foreach (byte[] record in records) stream.Write(record, 0, record.Length);
-        return stream.ToArray();
-    }
-    public static byte[] FitResolve(byte[] blob, int count) {
-        List<byte[]> records = SplitResolve(blob);
-        while (records.Count > count) records.RemoveAt(records.Count - 1);
-        while (records.Count < count) records.Add(new byte[4]);
-        return JoinResolve(records);
-    }
-
-    // FavoritesResolve record : [uint32 size][serialized ShellLink], built as Windows builds it :
-    // a link to the pinned item itself (SLDF_ALLOW_LINK_TO_LINK).
-    public const int RecordFormat = 2;
-    [DllImport("ole32.dll")] static extern int CreateStreamOnHGlobal(IntPtr memory, bool deleteOnRelease, out IntPtr stream);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetFlags(IntPtr p, out uint flags);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnSetFlags(IntPtr p, uint flags);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnPersistStreamSave(IntPtr p, IntPtr stream, int clearDirty);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnStreamSeek(IntPtr p, long offset, uint origin, out long position);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnStreamRead(IntPtr p, [Out] byte[] data, uint count, out uint read);
-    static readonly Guid IID_IShellLinkDataList = new Guid("45E2B4AE-B1C3-11D0-B92F-00A0C90312E1");
-    static readonly Guid IID_IPersistStream = new Guid("00000109-0000-0000-C000-000000000046");
-
-    static void RequireSuccess(int hr) {
-        if (hr < 0) Marshal.ThrowExceptionForHR(hr);
-    }
-    static T Slot<T>(IntPtr comObject, int slot) where T : class { return Vtbl<T>(Marshal.ReadIntPtr(comObject), slot); }
-    static byte[] BuildRecordFromPidl(IntPtr pidl) {
-        Guid cls = CLSID_ShellLink, iid = IID_IShellLinkW;
-        IntPtr link = IntPtr.Zero, dataList = IntPtr.Zero, persist = IntPtr.Zero, stream = IntPtr.Zero;
-        try {
+            Guid cls = CLSID_ShellLink, iid = IID_IShellLinkW;
+            uint flags, read; long size, position;
             RequireSuccess(CoCreateInstance(ref cls, IntPtr.Zero, 1, ref iid, out link));
             iid = IID_IShellLinkDataList;
             RequireSuccess(Slot<FnQueryInterface>(link, 0)(link, ref iid, out dataList));
-            uint linkFlags;
-            RequireSuccess(Slot<FnGetFlags>(dataList, 6)(dataList, out linkFlags));
-            RequireSuccess(Slot<FnSetFlags>(dataList, 7)(dataList, linkFlags | 0x00800000));
+            RequireSuccess(Slot<FnGetFlags>(dataList, 6)(dataList, out flags));
+            RequireSuccess(Slot<FnSetFlags>(dataList, 7)(dataList, flags | 0x00800000));   // SLDF_ALLOW_LINK_TO_LINK
             RequireSuccess(Slot<FnSetIDList>(link, 5)(link, pidl));
             iid = IID_IPersistStream;
             RequireSuccess(Slot<FnQueryInterface>(link, 0)(link, ref iid, out persist));
             RequireSuccess(CreateStreamOnHGlobal(IntPtr.Zero, true, out stream));
             RequireSuccess(Slot<FnPersistStreamSave>(persist, 6)(persist, stream, 1));
-            long size, position; uint read;
             RequireSuccess(Slot<FnStreamSeek>(stream, 5)(stream, 0, 1, out size));
             RequireSuccess(Slot<FnStreamSeek>(stream, 5)(stream, 0, 0, out position));
-            byte[] payload = new byte[size];
-            RequireSuccess(Slot<FnStreamRead>(stream, 3)(stream, payload, (uint)size, out read));
-            if (read != size) throw new InvalidOperationException("Incomplete ShellLink serialization.");
+            byte[] data = new byte[size];
+            RequireSuccess(Slot<FnStreamRead>(stream, 3)(stream, data, (uint)size, out read));
+            if (read != size) throw new InvalidOperationException("The record of a pin could not be read whole.");
             byte[] record = new byte[4 + size];
             Array.Copy(BitConverter.GetBytes((uint)size), record, 4);
-            Array.Copy(payload, 0, record, 4, payload.Length);
+            Array.Copy(data, 0, record, 4, data.Length);
             return record;
-        } finally {
-            foreach (IntPtr comObject in new IntPtr[] { stream, persist, dataList, link }) if (comObject != IntPtr.Zero) Release(comObject);
         }
-    }
-    // True when the record is the ShellLink Windows writes for a pin (SLDF_ALLOW_LINK_TO_LINK).
-    static bool IsWindowsRecord(byte[] record) {
-        return record != null && record.Length >= 4 + 0x4C && BitConverter.ToUInt32(record, 0) == record.Length - 4 &&
-               BitConverter.ToUInt32(record, 4) == 0x4C && (BitConverter.ToUInt32(record, 24) & 0x00800001) == 0x00800001;
-    }
-    public static void ValidateResolveRecord(byte[] record) {
-        if (!IsWindowsRecord(record)) throw new InvalidOperationException("A pin record in Windows' form is required.");
-    }
-    static IntPtr EntryPidl(byte[] entry) {
-        if (entry == null || entry.Length < 7) throw new InvalidOperationException("Invalid Favorites entry.");
-        int size = entry.Length - 5;
-        if (BitConverter.ToUInt32(entry, 1) != size)
-            throw new InvalidOperationException("Invalid Favorites entry size.");
-        IntPtr pidl = Marshal.AllocCoTaskMem(size), root = IntPtr.Zero;
-        Marshal.Copy(entry, 5, pidl, size);
-        if (entry[0] == 0) return pidl;
-        try {
-            RequireSuccess(SHGetSpecialFolderLocation(IntPtr.Zero, entry[0], out root));
-            IntPtr absolute = ILCombine(root, pidl);
-            if (absolute == IntPtr.Zero) throw new OutOfMemoryException();
-            return absolute;
-        } finally {
+        finally
+        {
+            Release(stream, persist, dataList, link);
             Marshal.FreeCoTaskMem(pidl);
-            if (root != IntPtr.Zero) ILFree(root);
         }
     }
-    public static bool IsRetiredEntry(byte[] entry) {
-        int last = LastItemOffset(entry);
-        if (last == 0) return false;
-        byte[] item = LastItem(entry, last);
-        byte[] repaired = RepairItem(item);
-        if (repaired != null) item = repaired;
-        int first = FirstBlock(item, item.Length);
-        for (int pos = first; first != 0 && pos < item.Length; pos += BitConverter.ToUInt16(item, pos))
-            if (BitConverter.ToUInt32(item, pos + 4) == 0xBEEF002C) return true;
+    // True when a record has the form Windows writes
+    internal static bool IsWindowsRecord(byte[] record)
+    {
+        return record.Length >= 4 + 0x4C && BitConverter.ToUInt32(record, 4) == 0x4C && (BitConverter.ToUInt32(record, 24) & 0x00800001) == 0x00800001;
+    }
+
+    // -- AppIDs --
+    // The AppID Windows gives a shortcut, which the taskbar lists its pin under; "" when it gives none
+    public static string GetShortcutAppId(string lnkPath)
+    {
+        Guid iid = IID_IShellItem;
+        IntPtr item, resolver = IntPtr.Zero, appId;
+        if (SHCreateItemFromParsingName(lnkPath, IntPtr.Zero, ref iid, out item) != 0) return "";
+        try
+        {
+            foreach (Guid resolverIid in IID_AppResolvers)
+            {
+                Guid cls = CLSID_AppResolver;
+                iid = resolverIid;
+                if (CoCreateInstance(ref cls, IntPtr.Zero, 0x17, ref iid, out resolver) == 0) break;
+                resolver = IntPtr.Zero;
+            }
+            if (resolver == IntPtr.Zero || Slot<FnGetAppIDForShortcut>(resolver, 3)(resolver, item, out appId) != 0 || appId == IntPtr.Zero) return "";
+            return TakeText(appId);
+        }
+        finally { Release(resolver, item); }
+    }
+    // The AppID the item a shortcut points to has of its own (an application, the Control Panel), else
+    // its parsing name; the name shown completes one that is no full name (all the network
+    // connections have the same). "" when the shortcut points to nothing.
+    public static string GetItemAppId(string lnkPath)
+    {
+        IntPtr pidl = ShortcutHelper.GetIdList(lnkPath), item = IntPtr.Zero, text;
+        if (pidl == IntPtr.Zero) return "";
+        try
+        {
+            Guid iid = IID_IShellItem2;
+            PropertyKey key = new PropertyKey();
+            key.FormatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+            key.PropertyId = 5;
+            if (SHCreateItemFromIDList(pidl, ref iid, out item) == 0 && Slot<FnGetPropertyText>(item, 17)(item, ref key, out text) == 0 && text != IntPtr.Zero)
+            {
+                string appId = TakeText(text);
+                if (appId.Length > 0) return appId;
+            }
+            string name = ShortcutHelper.GetShellPath(pidl);
+            if (string.IsNullOrEmpty(name)) return "";
+            if (name.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase)) return name.Substring(17);
+            return name.IndexOf(':') >= 0 || name.StartsWith("\\\\") ? name : name + "\\" + ShortcutHelper.GetShownName(pidl);
+        }
+        finally { Release(item); Marshal.FreeCoTaskMem(pidl); }
+    }
+    // The AppID of the application an execution alias starts (a file of
+    // %LOCALAPPDATA%\Microsoft\WindowsApps), read in the link it is; "" for any other file
+    public static string GetAliasAppId(string path)
+    {
+        using (SafeFileHandle handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))   // FILE_FLAG_OPEN_REPARSE_POINT
+        {
+            byte[] data = new byte[16384];
+            uint size;
+            if (handle.IsInvalid || !DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, data, (uint)data.Length, out size, IntPtr.Zero)) return "";   // FSCTL_GET_REPARSE_POINT
+            if (size <= 12 || BitConverter.ToUInt32(data, 0) != 0x8000001B) return "";   // IO_REPARSE_TAG_APPEXECLINK
+            string[] fields = Encoding.Unicode.GetString(data, 12, (int)size - 12).Split('\0');
+            return fields.Length > 1 ? fields[1] : "";
+        }
+    }
+
+    // -- The taskbar --
+    // Number of pins Windows reads in its list, from Windows 10 1809, -1 when it does not tell
+    public static int CountPinnedItems()
+    {
+        Guid cls = CLSID_TaskbandPin, iid = IID_IPinnedList3;
+        IntPtr pinnedList, pins = IntPtr.Zero, pidl;
+        uint fetched;
+        if (CoCreateInstance(ref cls, IntPtr.Zero, 0x17, ref iid, out pinnedList) != 0) return -1;
+        try
+        {
+            if (Slot<FnEnumPins>(pinnedList, 3)(pinnedList, out pins) != 0 || pins == IntPtr.Zero) return -1;
+            int count = 0;
+            while (Slot<FnEnumNext>(pins, 3)(pins, 1, out pidl, out fetched) == 0 && pidl != IntPtr.Zero) { Marshal.FreeCoTaskMem(pidl); count++; }
+            return count;
+        }
+        finally { Release(pins, pinnedList); }
+    }
+    // Tells the taskbar that its pin list changed
+    public static void SendPinNotify()
+    {
+        IntPtr rebar = FindWindowEx(FindWindow("Shell_TrayWnd", null), IntPtr.Zero, "ReBarWindow32", null);
+        IntPtr band = rebar == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+        if (band != IntPtr.Zero) PostMessage(band, 0x446, IntPtr.Zero, IntPtr.Zero);
+    }
+    // Makes the shell read a shortcut again : renamed to the same name, then updated
+    public static void NotifyShortcutChanged(string lnkPath)
+    {
+        IntPtr path = Marshal.StringToHGlobalUni(lnkPath);
+        try
+        {
+            SHChangeNotify(0x00000001, 0x1005, path, path);          // SHCNE_RENAMEITEM, SHCNF_PATHW | SHCNF_FLUSH
+            SHChangeNotify(0x00002000, 0x1005, path, IntPtr.Zero);   // SHCNE_UPDATEITEM
+        }
+        finally { Marshal.FreeHGlobal(path); }
+    }
+    // The mutex explorer.exe holds while it changes the pin list
+    private static IntPtr _mutexHandle = IntPtr.Zero;
+    public static bool AcquirePinMutex(int timeoutMs)
+    {
+        if (_mutexHandle != IntPtr.Zero) return false;
+        IntPtr handle = CreateMutexExW(IntPtr.Zero, "TaskbarPinListMutex", 0, 0x001F0001);
+        if (handle == IntPtr.Zero) return false;
+        uint result = WaitForSingleObject(handle, (uint)timeoutMs);
+        if (result == 0 || result == 0x80) { _mutexHandle = handle; return true; }
+        CloseHandle(handle);
         return false;
     }
-    // The record of an entry, built from its own PIDL as Windows does.
-    public static byte[] GetEntryResolveRecord(byte[] entry) {
-        return RunOnSTA<byte[]>(delegate() {
-            IntPtr pidl = EntryPidl(entry);
-            try { return BuildRecordFromPidl(pidl); } finally { ILFree(pidl); }
-        });
+    public static void ReleasePinMutex()
+    {
+        if (_mutexHandle == IntPtr.Zero) return;
+        ReleaseMutex(_mutexHandle); CloseHandle(_mutexHandle);
+        _mutexHandle = IntPtr.Zero;
     }
-    public static byte[] SetResolveRecord(byte[] blob, int count, int index, byte[] record) {
-        if (index < 0 || index >= count) throw new ArgumentOutOfRangeException("index");
-        ValidateResolveRecord(record);
-        System.Collections.Generic.List<byte[]> records = SplitResolve(FitResolve(blob, count));
-        records[index] = record;
-        return JoinResolve(records);
-    }
-    // Fills the empty records of the active entries; a record that cannot be built stays empty.
-    public static byte[] BuildResolveCache(byte[] favorites, byte[] resolve, bool repairMissing) {
-        System.Collections.Generic.List<byte[]> entries = SplitFavorites(favorites);
-        System.Collections.Generic.List<byte[]> records = SplitResolve(FitResolve(resolve, entries.Count));
-        if (repairMissing) {
-            for (int i = 0; i < entries.Count; i++) {
-                if (records[i].Length != 4 || IsRetiredEntry(entries[i])) continue;
-                try { records[i] = GetEntryResolveRecord(entries[i]); } catch { }
-            }
-        }
-        return JoinResolve(records);
-    }
-    public static void ValidatePinState(byte[] favorites, byte[] resolve) {
-        if (SplitFavorites(favorites).Count != SplitResolve(resolve).Count)
-            throw new InvalidOperationException("Favorites and FavoritesResolve must have matching records.");
-    }
-    public static bool BytesEqual(byte[] left, byte[] right) {
-        int leftLength = left == null ? 0 : left.Length;
-        int rightLength = right == null ? 0 : right.Length;
+
+    public static bool BytesEqual(byte[] left, byte[] right)
+    {
+        int leftLength = left == null ? 0 : left.Length, rightLength = right == null ? 0 : right.Length;
         if (leftLength != rightLength) return false;
         for (int i = 0; i < leftLength; i++) if (left[i] != right[i]) return false;
         return true;
     }
-
-    private static byte[] BuildBlobEntry(IntPtr pidl, string beef001dContent)
+    // True when two shortcuts differ by the last access time of their target only (in the header, and
+    // in the BEEF0004 block of each item of the target's path)
+    public static bool IsSameShortcut(byte[] left, byte[] right)
     {
-        IntPtr lastPtr = ILFindLastID(pidl);
-        if (lastPtr == IntPtr.Zero) return null;
-        int prefixLen = (int)((long)lastPtr - (long)pidl);
-        ushort lastCb = (ushort)Marshal.ReadInt16(lastPtr);
-        if (lastCb < 4) return null;
-        byte[] lastItem = new byte[lastCb];
-        Marshal.Copy(lastPtr, lastItem, 0, lastCb);
-        byte[] patched = InjectBeef001D(lastItem, beef001dContent);
-        if (patched == null) return null;
-        int newPidlLen = prefixLen + patched.Length + 2;
-        byte[] result = new byte[1 + 4 + newPidlLen];
-        result[0] = 0x00;
-        Array.Copy(BitConverter.GetBytes((uint)newPidlLen), 0, result, 1, 4);
-        Marshal.Copy(pidl, result, 5, prefixLen);
-        Array.Copy(patched, 0, result, 5 + prefixLen, patched.Length);
-        return result;
-    }
-
-    private static byte[] GetBlobEntryInternal(string path, string beef001dContent, bool useFilesystem)
-    {
-        IntPtr pidl;
-        if (useFilesystem) { pidl = ILCreateFromPathW(path); }
-        else { uint sfgao; if (SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out sfgao) != 0) pidl = IntPtr.Zero; }
-        if (pidl == IntPtr.Zero) return null;
-        try { return BuildBlobEntry(pidl, beef001dContent); }
-        finally { ILFree(pidl); }
-    }
-
-    public static byte[] GetBlobEntryEx(string lnkFullPath, string beef001dContent)
-    {
-        return GetBlobEntryInternal(lnkFullPath, beef001dContent, false);
-    }
-
-    public static byte[] GetBlobEntryFs(string lnkFullPath, string beef001dContent)
-    {
-        return GetBlobEntryInternal(lnkFullPath, beef001dContent, true);
-    }
-
-    // The AppID Windows gives the shortcut, the one the taskbar stores in BEEF001D.
-    public static string GetShortcutAppId(string lnkPath)
-    {
-        Guid iidItem = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
-        IntPtr psi;
-        if (SHCreateItemFromParsingName(lnkPath, IntPtr.Zero, ref iidItem, out psi) != 0) return "";
-        try
+        if (left.Length != right.Length || left.Length < 0x4E || BitConverter.ToUInt32(left, 0) != 0x4C) return BytesEqual(left, right);
+        byte[] compared = (byte[])left.Clone();
+        Array.Copy(right, 0x24, compared, 0x24, 8);
+        int end = (BitConverter.ToUInt32(left, 0x14) & 1) == 0 ? 0 : Math.Min(left.Length, 0x4E + BitConverter.ToUInt16(left, 0x4C));
+        for (int pos = 0x4E, size; pos + 2 <= end && (size = BitConverter.ToUInt16(left, pos)) >= 2 && pos + size <= end; pos += size)
         {
-            string[] resolvers = { "DE25675A-72DE-44B4-9373-05170450C140", "46A6EEFF-908E-4DC6-92A6-64BE9177B41C" };
-            foreach (string resolverIid in resolvers)
-            {
-                Guid cls = new Guid("660B90C8-73A9-4B58-8CAE-355B7F55341B"), iid = new Guid(resolverIid);
-                IntPtr resolver;
-                if (CoCreateInstance(ref cls, IntPtr.Zero, 0x17, ref iid, out resolver) != 0) continue;
-                try
-                {
-                    IntPtr vtbl = Marshal.ReadIntPtr(resolver);
-                    FnGetAppIDForShortcut getAppId = (FnGetAppIDForShortcut)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtbl, 3 * IntPtr.Size), typeof(FnGetAppIDForShortcut));
-                    IntPtr appIdPtr;
-                    if (getAppId(resolver, psi, out appIdPtr) != 0 || appIdPtr == IntPtr.Zero) return "";
-                    try { return Marshal.PtrToStringUni(appIdPtr) ?? ""; }
-                    finally { Marshal.FreeCoTaskMem(appIdPtr); }
-                }
-                finally { Release(resolver); }
-            }
-            return "";
+            byte[] item = new byte[size];
+            Array.Copy(left, pos, item, 0, size);
+            int block = FindBlock(item, 0xBEEF0004);
+            if (block >= 0 && block + 16 <= size) Array.Copy(right, pos + block + 12, compared, pos + block + 12, 4);
         }
-        finally { Release(psi); }
+        return BytesEqual(compared, right);
     }
+}
 
-    private static void Release(IntPtr unknown)
-    {
-        FnRelease release = (FnRelease)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(unknown), 2 * IntPtr.Size), typeof(FnRelease));
-        release(unknown);
-    }
+// -- The pin list : its entries (Favorites, ended by 0xFF) and their records (FavoritesResolve), always as many --
+public sealed class TaskbarPinList
+{
+    private readonly List<byte[]> entries = new List<byte[]>(), records = new List<byte[]>();
+    // True when Favorites held something else than whole entries : those that could be read are kept, without their records
+    private bool wasDamaged;
+    public bool WasDamaged { get { return wasDamaged; } }
 
-    public static bool IsActivePath(byte[] favorites, string path) {
-        if (string.IsNullOrEmpty(path)) return false;
-        foreach (byte[] entry in SplitFavorites(favorites))
-            if (!IsRetiredEntry(entry) && string.Equals(GetEntryPath(entry), path, StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
-    }
-    public sealed class PinState {
-        public byte[] Favorites;
-        public byte[] Resolve;
-        public bool Changed;
-        public bool Added;
-        public int Index;
-    }
-    // Puts the item in the pin list : the entry already holding it (same AppID, else same .lnk) is
-    // kept, and repaired when needed, unless it is retired or points to another .lnk, in which
-    // case the new entry replaces it at the same position; otherwise the new entry is appended.
-    // The item gets the record unless its entry is kept with a record in Windows' form, and
-    // FavoritesResolve is aligned on Favorites (missing records are filled).
-    public static PinState PreparePinState(byte[] favorites, byte[] resolve, string path, string appId, byte[] entry, byte[] record) {
-        if (entry == null) throw new InvalidOperationException("A PIDL is required.");
-        byte[] originalFavorites = favorites;
-        if (favorites == null) favorites = new byte[] { 0xFF };
-        byte[] cache = FitResolve(resolve, CountEntries(favorites));
-        ValidateResolveRecord(record);
-        int index = FindEntryByAppId(favorites, appId);
-        if (index < 0) index = FindEntryByPath(favorites, path);
-        bool added = index < 0, setRecord = true;
-        if (added) {
-            index = CountEntries(favorites);
-            favorites = AppendEntry(favorites, entry);
-        } else {
-            byte[] pinnedEntry = GetEntry(favorites, index);
-            if (IsRetiredEntry(pinnedEntry) || !string.Equals(GetEntryPath(pinnedEntry), path, StringComparison.OrdinalIgnoreCase)) {
-                favorites = ReplaceEntry(favorites, index, entry);
-            } else {
-                byte[] repairedEntry = FixEntry(pinnedEntry, appId);
-                if (repairedEntry != null) favorites = ReplaceEntry(favorites, index, repairedEntry);
-                setRecord = !IsWindowsRecord(SplitResolve(cache)[index]);
-            }
-        }
-        if (setRecord) cache = SetResolveRecord(cache, CountEntries(favorites), index, record);
-        cache = BuildResolveCache(favorites, cache, true);
-        ValidatePinState(favorites, cache);
-        PinState state = new PinState();
-        state.Favorites = favorites;
-        state.Resolve = cache;
-        state.Index = index;
-        state.Added = added;
-        state.Changed = !BytesEqual(originalFavorites, favorites) || !BytesEqual(resolve, cache);
-        return state;
-    }
-
-    public sealed class OwnedFileWrite {
-        public bool Created;
-        public bool Changed;
-        public bool Uncertain;
-        public byte[] ExpectedBytes;
-        public Exception Error;
-    }
-    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenOwnedFile(string path, uint access, uint sharing,
-                                                                                  IntPtr security, uint mode, uint flags, IntPtr template);
-    private static byte[] ReadOwnedStream(FileStream stream) {
-        if (stream.Length > int.MaxValue) throw new IOException("The shortcut is too large.");
-        byte[] bytes = new byte[(int)stream.Length];
-        stream.Position = 0;
-        int read = 0;
-        while (read < bytes.Length) {
-            int count = stream.Read(bytes, read, bytes.Length - read);
-            if (count == 0) throw new IOException("The shortcut could not be read completely.");
-            read += count;
-        }
-        return bytes;
-    }
-    public static OwnedFileWrite WriteOwnedFile(string path, byte[] content, bool existed, byte[] expectedBefore) {
-        OwnedFileWrite result = new OwnedFileWrite();
-        FileStream stream = null;
-        Microsoft.Win32.SafeHandles.SafeFileHandle handle = null;
-        try {
-            handle = OpenOwnedFile(path, 0xC0000000, 1, IntPtr.Zero, existed ? 3u : 1u, 0x80000080, IntPtr.Zero);
-            if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            result.Created = !existed;
-            stream = new FileStream(handle, FileAccess.ReadWrite, 1, false);
-            byte[] before = ReadOwnedStream(stream);
-            if (existed && expectedBefore != null && !BytesEqual(before, expectedBefore))
-                throw new IOException("The shortcut changed before its write.");
-            result.ExpectedBytes = before;
-            if (BytesEqual(before, WithAccessTimeOf(content, before))) return result;
-            result.Changed = true;
-            stream.Position = 0;
-            stream.Write(content, 0, content.Length);
-            stream.SetLength(content.Length);
-            stream.Flush();
-            result.ExpectedBytes = content;
-        } catch (Exception error) {
-            result.Error = error;
-            if (stream != null && (result.Created || result.Changed)) {
-                try { result.ExpectedBytes = ReadOwnedStream(stream); }
-                catch { result.Uncertain = true; result.ExpectedBytes = null; }
-            }
-            else if (result.Created) result.Uncertain = true;
-        } finally {
-            if (stream != null) {
-                try { stream.Dispose(); }
-                catch (Exception error) { if (result.Error == null) result.Error = error; result.Uncertain = true; }
-            }
-            if (handle != null) handle.Dispose();
-        }
-        return result;
-    }
-    // The shortcut with the last access times (target in the header, every item of the target
-    // path in its BEEF0004 block) taken from another shortcut of the same layout.
-    private static byte[] WithAccessTimeOf(byte[] content, byte[] other)
+    public static TaskbarPinList Parse(byte[] favorites, byte[] resolve)
     {
-        if (content.Length != other.Length || content.Length < 0x4E || BitConverter.ToUInt32(content, 0) != 0x4C) return content;
-        byte[] result = (byte[])content.Clone();
-        Array.Copy(other, 0x24, result, 0x24, 8);
-        if ((BitConverter.ToUInt32(content, 0x14) & 1) == 0) return result;
-        int end = Math.Min(content.Length, 0x4E + BitConverter.ToUInt16(content, 0x4C));
-        for (int pos = 0x4E, cb; pos + 2 <= end && (cb = BitConverter.ToUInt16(content, pos)) >= 2 && pos + cb <= end; pos += cb) {
-            byte[] item = new byte[cb];
-            Array.Copy(content, pos, item, 0, cb);
-            int first = FirstBlock(item, cb);
-            for (int block = first; first != 0 && block < cb; block += BitConverter.ToUInt16(item, block))
-                if (BitConverter.ToUInt32(item, block + 4) == 0xBEEF0004 && block + 16 <= cb) Array.Copy(other, pos + block + 12, result, pos + block + 12, 4);
-        }
-        return result;
-    }
-    public static bool WriteInPlace(string path, byte[] content)
-    {
-        byte[] current = File.ReadAllBytes(path);
-        if (current.Length == content.Length)
+        TaskbarPinList list = new TaskbarPinList();
+        int pos = 0, last = favorites == null ? -1 : favorites.Length - 1;
+        while (pos < last || (pos == last && favorites[pos] != 0xFF))
         {
-            int i = 0;
-            while (i < content.Length && current[i] == content[i]) i++;
-            if (i == content.Length) return false;
+            int end = EntryEnd(favorites, pos, list.wasDamaged);
+            if (end < 0) { list.wasDamaged = true; pos++; continue; }
+            byte[] entry = new byte[end - pos];
+            Array.Copy(favorites, pos, entry, 0, entry.Length);
+            list.entries.Add(entry);
+            pos = end;
         }
-        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read))
+        if (last >= 0 && pos != last) list.wasDamaged = true;
+        pos = 0;
+        while (!list.wasDamaged && resolve != null && pos + 4 <= resolve.Length && list.records.Count < list.entries.Count)
         {
-            fs.Write(content, 0, content.Length);
-            fs.SetLength(content.Length);
+            uint size = BitConverter.ToUInt32(resolve, pos);
+            if (size > (long)resolve.Length - pos - 4) { list.records.Clear(); break; }
+            byte[] record = new byte[4 + size];
+            Array.Copy(resolve, pos, record, 0, record.Length);
+            list.records.Add(record);
+            pos += record.Length;
         }
-        return true;
+        while (list.records.Count < list.entries.Count) list.records.Add(new byte[4]);
+        return list;
     }
-
-    // The taskbar compares write times in 2-second steps.
-    public static void KeepNewWriteTime(string path, DateTime previousUtc)
+    // End of the entry starting at pos, -1 when it is not a whole one. After a damaged part, only an
+    // entry starting with a folder of the desktop is one.
+    private static int EntryEnd(byte[] favorites, int pos, bool rootOnly)
     {
-        if ((File.GetLastWriteTimeUtc(path) - previousUtc).TotalSeconds < 2) File.SetLastWriteTimeUtc(path, previousUtc.AddSeconds(2));
-    }
-
-    // SHCNE_RENAMEITEM onto itself, then SHCNE_UPDATEITEM.
-    public static void NotifyShortcutChanged(string lnkPath)
-    {
-        IntPtr pathPtr = Marshal.StringToHGlobalUni(lnkPath);
-        try
+        if (pos + 7 > favorites.Length) return -1;
+        uint size = BitConverter.ToUInt32(favorites, pos + 1);
+        if (size < 2 || size > (long)favorites.Length - pos - 5) return -1;
+        int end = pos + 5 + (int)size, item = pos + 5;
+        if (rootOnly && (size < 22 || favorites[pos] != 0 || BitConverter.ToUInt16(favorites, item) < 20 || favorites[item + 2] != 0x1F)) return -1;
+        while (item + 2 <= end && BitConverter.ToUInt16(favorites, item) != 0)
         {
-            SHChangeNotify(0x00000001, 0x1005, pathPtr, pathPtr);
-            SHChangeNotify(0x00002000, 0x1005, pathPtr, IntPtr.Zero);
+            int itemSize = BitConverter.ToUInt16(favorites, item);
+            if (itemSize < 2 || itemSize > end - item) return -1;
+            item += itemSize;
         }
-        finally { Marshal.FreeHGlobal(pathPtr); }
+        return item + 2 == end ? end : -1;
     }
 
-    public static void SendPinNotify()
+    public int Count { get { return entries.Count; } }
+    public bool IsActive(int index) { return index >= 0 && !TaskbarPinHelper.IsRetiredEntry(entries[index]); }
+    // Number of pins Windows shows
+    public int ActiveCount { get { int count = 0; for (int i = 0; i < entries.Count; i++) if (IsActive(i)) count++; return count; } }
+    public byte[] GetEntry(int index) { return entries[index]; }
+    public int Add(byte[] entry) { entries.Add(entry); records.Add(new byte[4]); return entries.Count - 1; }
+    // A repaired entry keeps its record, as it points to the same item; one that replaces another gets an empty record
+    public void SetEntry(int index, byte[] entry, bool isRepaired) { entries[index] = entry; if (!isRepaired) records[index] = new byte[4]; }
+    public void SetRecord(int index, byte[] record) { records[index] = record; }
+    // True for an active entry whose record is empty or, with anyForm false, not in the form Windows writes
+    public bool NeedsRecord(int index, bool anyForm)
     {
-        IntPtr tray = FindWindow("Shell_TrayWnd", null);
-        if (tray == IntPtr.Zero) return;
-        IntPtr rebar = FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
-        if (rebar == IntPtr.Zero) return;
-        IntPtr band = FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
-        if (band == IntPtr.Zero) return;
-        PostMessage(band, 0x446, IntPtr.Zero, IntPtr.Zero);
+        return IsActive(index) && (records[index].Length == 4 || (!anyForm && !TaskbarPinHelper.IsWindowsRecord(records[index])));
+    }
+    // Index of the entry of a file or of an AppID, an active one first; -1 when there is none
+    public int IndexOfPath(string path) { return IndexOf(path, true); }
+    public int IndexOfAppId(string appId) { return IndexOf(appId, false); }
+    private int IndexOf(string text, bool isPath)
+    {
+        int retired = -1;
+        for (int i = 0; i < entries.Count && !string.IsNullOrEmpty(text); i++)
+        {
+            string found = isPath ? TaskbarPinHelper.GetEntryPath(entries[i]) : TaskbarPinHelper.GetEntryAppId(entries[i]);
+            if (!string.Equals(found, text, StringComparison.OrdinalIgnoreCase)) continue;
+            if (IsActive(i)) return i;
+            if (retired < 0) retired = i;
+        }
+        return retired;
     }
 
-    private static IntPtr _mutexHandle = IntPtr.Zero;
-
-    public static bool AcquirePinMutex(int timeoutMs)
+    public byte[] Favorites { get { return Join(entries, true); } }
+    public byte[] Resolve { get { return Join(records, false); } }
+    private static byte[] Join(List<byte[]> parts, bool isEnded)
     {
-        if (_mutexHandle != IntPtr.Zero) return false;
-        IntPtr h = CreateMutexExW(IntPtr.Zero, "TaskbarPinListMutex", 0, 0x001F0001);
-        if (h == IntPtr.Zero) return false;
-        uint r = WaitForSingleObject(h, (uint)timeoutMs);
-        if (r == 0 || r == 0x80) { _mutexHandle = h; return true; }
-        CloseHandle(h); return false;
-    }
-
-    public static void ReleasePinMutex()
-    {
-        if (_mutexHandle != IntPtr.Zero) { ReleaseMutex(_mutexHandle); CloseHandle(_mutexHandle); _mutexHandle = IntPtr.Zero; }
+        MemoryStream ms = new MemoryStream();
+        foreach (byte[] part in parts) ms.Write(part, 0, part.Length);
+        if (isEnded) ms.WriteByte(0xFF);
+        return ms.ToArray();
     }
 }
 '@
@@ -2491,7 +1956,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 
 [TaskBarHelper]::SetAppId($script:AppId)
 
-#region ── ICON ─
+#region -- ICON -
 
 $iconBase64 = ""
 if ([string]::IsNullOrEmpty($iconBase64)) {
@@ -2515,7 +1980,7 @@ if ([string]::IsNullOrEmpty($iconBase64)) {
     $script:AppIcoBytes = [IcoBuilder]::BuildFromBase64($iconBase64)
 }
 
-#region ── LOGGING ─
+#region -- LOGGING -
 
 $script:LogDir  = [System.IO.Path]::Combine($env:TEMP, $script:AppName)
 if (!([System.IO.Directory]::Exists($script:LogDir))) { [System.IO.Directory]::CreateDirectory($script:LogDir) | Out-Null }
@@ -2543,7 +2008,7 @@ function Write-Log {
     }
     try { [IO.File]::AppendAllText($script:LogFile, "$msg`r`n") } catch {}
 }
-Write-Log "═══ $($script:AppName) v$($script:Version) started ═══"
+Write-Log "=== $($script:AppName) v$($script:Version) started ==="
 Write-Log "PowerShell version : $($PSVersionTable.PSVersion)"
 Write-Log "CLR version : $([Environment]::Version)"
 Write-Log "OS : $([Environment]::OSVersion.VersionString)"
@@ -2553,7 +2018,7 @@ else          { Write-Log "Running without administrator privileges"}
 
 Update-LoadingPopup 20  "Loading..."
 
-#region ── PS2.0 HELPERS ─
+#region -- PS2.0 HELPERS -
 
 # .NET 3.5 does not have [string]::IsNullOrWhiteSpace
 function Test-StringEmpty {
@@ -2573,12 +2038,10 @@ function Test-IconSourceEmpty {
     return (Test-StringEmpty (Get-CleanInput $iconPathTextbox.Text))
 }
 
-#region ── SCRIPT VARIABLES ─
+#region -- SCRIPT VARIABLES -
 
 $script:HitTestPassThruControls = New-Object System.Collections.Generic.List[System.Windows.Forms.Control]
 $script:HitTestNativeWindows    = New-Object System.Collections.ArrayList
-$script:CleanupDone             = $false
-
 $script:UserPinnedStartMenu     = $false
 $script:GroupPadding            = 10
 
@@ -2593,8 +2056,7 @@ $script:SuppressPreviewUpdate   = $false
 
 $script:AdsProbeCache = @{}
 $script:CplItemCache  = @{}
-$script:CpItemsCache  = $null   # Control Panel picker : its items and their icons, read once
-$script:CpIconCache   = @{}
+$script:CpItems       = $null   # Control Panel picker : its files and their icons, read once
 
 # Characters an AUMID may hold here : those of "Company.App.1", plus "_" and "!" of a Store
 # app's ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
@@ -2602,12 +2064,15 @@ $script:CpIconCache   = @{}
 $script:AumidCleanRegex = New-Object System.Text.RegularExpressions.Regex('[^a-zA-Z0-9.\-_!]')
 $script:AumidLeadDotRegex = New-Object System.Text.RegularExpressions.Regex('^\.+')
 
+# Targets that run something, whose taskbar buttons an AUMID can group
+$script:AumidExtensions = @('.exe', '.bat', '.cmd', '.ps1', '.vbs', '.com', '.msi', '.wsf', '.scr')
+
 $script:BuiltIconMenuPath = $null
-$script:ShellTargetIconCache = $null
-$script:PinButtonBusy = $false
-$script:TaskbarPinBusy = $false
-$script:LastPinnedTaskbarFile = ""
-$script:LastPinnedConfigKey   = ""     # target|lnk snapshot from the last taskbar pin
+$script:PinButtonBusy  = $false
+$script:LastPinnedFile = ''            # pinned shortcut last written, and the target|location it was made for
+$script:LastPinnedKey  = ''
+$script:SavedFields    = ''            # what the fields said of the shortcut last read or written (Get-FieldsKey)
+$script:ImportedAumid  = ''            # AUMID of the shortcut last read, kept whatever its characters
 $script:LnkHintShown          = $null  # warning under Shortcut location set by Update-CreateButtonState
 $script:AutoAumid             = $null  # AUMID filled in by a dropped app, cleared with it when the target changes
 $script:AutoAumidTarget       = $null
@@ -2650,9 +2115,14 @@ $script:AboutHoverColor  = [System.Drawing.Color]::FromArgb(210, 210, 210)
 
 [DarkMode]::Init()
 
-#region ── HELPER FUNCTIONS ─
+#region -- HELPER FUNCTIONS -
 
 Update-LoadingPopup 50 "Loading..."
+
+# -- True when Windows shows applications in dark mode --
+function Test-SystemDarkMode {
+    return [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize', 'AppsUseLightTheme', 1) -eq 0
+}
 
 # Type cache for resolved control types (avoids repeated reflection lookups)
 $script:ControlTypeCache = @{}
@@ -2819,6 +2289,90 @@ function New-Control {
 }
 Set-Alias -Name gen -Value New-Control
 
+# -- Scale the controls of a window : places and sizes by SizeRatio, fonts by FontRatio --
+function Resize-ControlTree {
+    param([System.Windows.Forms.Control]$Root, [float]$SizeRatio, [float]$FontRatio)
+    $controls = New-Object System.Collections.ArrayList
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        foreach ($child in $stack.Pop().Controls) { $stack.Push($child); [void]$controls.Add($child) }
+    }
+    if ([Math]::Abs($FontRatio - 1) -ge 0.001) {
+        # All the fonts are read first : a control may take that of its parent
+        $textControls = @($controls | Where-Object {
+            $_ -is [System.Windows.Forms.Label] -or $_ -is [System.Windows.Forms.ButtonBase] -or $_ -is [System.Windows.Forms.TextBox] -or
+            $_ -is [System.Windows.Forms.ListView] -or $_ -is [System.Windows.Forms.GroupBox] })
+        $fonts = @($textControls | ForEach-Object { $_.Font })
+        $scaledFonts = @{}
+        for ($i = 0; $i -lt $textControls.Count; $i++) {
+            $font = $fonts[$i]
+            $key  = '{0}|{1}|{2}' -f $font.FontFamily.Name, $font.Size, [int]$font.Style
+            if (-not $scaledFonts.ContainsKey($key)) { $scaledFonts[$key] = New-Object System.Drawing.Font($font.FontFamily, [float]($font.Size * $FontRatio), $font.Style) }
+            $textControls[$i].Font = $scaledFonts[$key]
+        }
+    }
+    if ([Math]::Abs($SizeRatio - 1) -lt 0.001) { return }
+    foreach ($control in $controls) {
+        if ($control.Dock -eq [System.Windows.Forms.DockStyle]::None) {
+            if (-not $control.AutoSize) { $control.Size = New-Object System.Drawing.Size([int]($control.Width * $SizeRatio), [int]($control.Height * $SizeRatio)) }
+            $control.Location = New-Object System.Drawing.Point([int]($control.Location.X * $SizeRatio), [int]($control.Location.Y * $SizeRatio))
+        }
+        $limit = $control.MaximumSize
+        if ($limit.Width -gt 0 -or $limit.Height -gt 0) { $control.MaximumSize = New-Object System.Drawing.Size([int]($limit.Width * $SizeRatio), [int]($limit.Height * $SizeRatio)) }
+    }
+}
+
+# -- Show a dialog laid out for 96 dpi --
+# Under the PowerShell host, WinForms keeps the DPI of the startup for every window, one opened after a
+# change of scale included : the sizes are scaled by hand, by the scale of the display, and the fonts by
+# its change since the startup. Both follow the display while the dialog is open. Layout, a script
+# block, then places what depends on the size of the window.
+$script:OpenDialog = $null
+function Show-ScaledDialog {
+    param($Dialog, [scriptblock]$Layout)
+    $script:OpenDialog = @{ Form = $Dialog; Scale = 1.0; Layout = $Layout }
+    Resize-OpenDialog $script:DPI_Factor ($script:DPI_Factor / $script:StartupDpiFactor)
+    $Dialog.add_DpiScaleChanged({
+        param($newScale)
+        $ratio = [float]$newScale / $script:OpenDialog.Scale
+        Resize-OpenDialog $ratio $ratio
+    })
+    try { [void]$Dialog.ShowDialog($form) }
+    finally {
+        $script:OpenDialog = $null
+        $Dialog.Dispose()
+    }
+}
+function Resize-OpenDialog {
+    param([float]$SizeRatio, [float]$FontRatio)
+    $dialog = $script:OpenDialog.Form
+    $script:OpenDialog.Scale = [float]($script:OpenDialog.Scale * $SizeRatio)
+    $dialog.SuspendLayout()
+    try {
+        Resize-ControlTree $dialog $SizeRatio $FontRatio
+        $dialog.ClientSize = New-Object System.Drawing.Size([int]($dialog.ClientSize.Width * $SizeRatio), [int]($dialog.ClientSize.Height * $SizeRatio))
+        if ($null -ne $script:OpenDialog.Layout) { & $script:OpenDialog.Layout }
+    }
+    finally { $dialog.ResumeLayout($true) }
+    $dialog.Invalidate($true)
+}
+
+# -- Draw images at the best quality --
+function Set-HighQuality {
+    param([System.Drawing.Graphics]$Graphics)
+    $Graphics.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $Graphics.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $Graphics.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $Graphics.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+}
+# Draws the image in the Tag of a control over all of it
+$script:ImagePaintHandler = {
+    param($s, $e)
+    Set-HighQuality $e.Graphics
+    $e.Graphics.DrawImage($s.Tag, 0, 0, $s.Width, $s.Height)
+}
+
 $script:GroupBoxPaintHandler = {
     param($s, $e)
     $g   = $e.Graphics
@@ -2857,111 +2411,81 @@ function Split-IconReference {
     return @{ Path = $iconPath; Index = $iconIndex }
 }
 
+# -- Show that the window is at work --
+function Set-BusyCursor {
+    param([bool]$IsBusy)
+    $form.UseWaitCursor = $IsBusy
+    $form.Cursor = if ($IsBusy) { [System.Windows.Forms.Cursors]::WaitCursor } else { [System.Windows.Forms.Cursors]::Default }
+    if ($IsBusy) { [System.Windows.Forms.Application]::DoEvents() }
+}
+
+# -- A colour of the current theme, from its red, green and blue in dark mode, then in light mode --
+function Get-ModeColor {
+    param([int[]]$Dark, [int[]]$Light)
+    $rgb = if ($script:IsDarkMode) { $Dark } else { $Light }
+    return [System.Drawing.Color]::FromArgb($rgb[0], $rgb[1], $rgb[2])
+}
+
+# -- Set the target as it is, without looking for arguments in it --
+function Set-TargetText {
+    param([string]$Text)
+    $script:SuppressTargetSplit = $true
+    try { $textTarget.Text = $Text } finally { $script:SuppressTargetSplit = $false }
+}
+
 # Process a shell item drop (UWP apps, virtual shell objects) based on target zone
 function Invoke-ShellItemDrop {
-    param(
-        [System.Windows.Forms.IDataObject]$DataObject,
-        [string]$Zone
-    )
-    $form.UseWaitCursor = $true
-    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    [System.Windows.Forms.Application]::DoEvents()
+    param([System.Windows.Forms.IDataObject]$DataObject, [string]$Zone)
+    Set-BusyCursor $true
     try {
         $stream = $DataObject.GetData("Shell IDList Array")
         if ($null -eq $stream) { return }
-        $cidaBytes = $stream.ToArray()
+        $cidaBytes   = $stream.ToArray()
         $shellPath   = [ShellDropHelper]::ResolvePath($cidaBytes)
         $displayName = [ShellDropHelper]::ResolveDisplayName($cidaBytes)
         if (Test-StringEmpty $shellPath) {
-            Write-Log "Shell item drop : CIDA resolved to empty path" -Level Warning
+            Write-Log "Shell item drop : the item has no path" -Level Warning
             return
         }
         Write-Log "Shell item drop : '$shellPath' ($displayName) on zone '$Zone'"
         switch ($Zone) {
             'icon' {
                 $script:SuppressPreviewUpdate = $true
-                try {
-                    $bitmap = [ShellDropHelper]::ExtractIconFromCida($cidaBytes)
-                    if ($null -ne $bitmap) {
-                        $icoBytes = [IcoBuilder]::BuildFromBitmap($bitmap)
-                        $bitmap.Dispose()
-                        $radioIcon_Base64.Checked = $true
-                        $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($icoBytes)
-                        Write-Log "Icon resolved from shell item : $displayName ($($icoBytes.Length) bytes)"
-                    }
-                    else {
-                        Write-Log "Shell item drop : icon extraction failed" -Level Warning
-                    }
-                }
+                try { [void](Set-BitmapIconSource ([ShellDropHelper]::ExtractIconFromCida($cidaBytes)) $displayName) }
                 finally {
                     $script:SuppressPreviewUpdate = $false
                     Update-IconPreview
                 }
             }
             'target' {
-                # Pre-extract icon from CIDA before setting text (which triggers Update-IconPreview)
-                if ($null -ne $script:ShellTargetIconCache) {
-                    try { $script:ShellTargetIconCache.Dispose() } catch {}
-                }
-                $script:ShellTargetIconCache = [ShellDropHelper]::ExtractIconFromCida($cidaBytes)
-                # Bare AUMID detection : an app of the Applications folder resolves to its AUMID alone,
-                # "PackageFamily!AppId" for a Store app, "Chrome" or "{GUID}\App.exe" for a desktop one
-                if (-not $script:ShellTargetRegex.IsMatch($shellPath.TrimStart()) -and $shellPath -notmatch '^([a-zA-Z]:|\\\\)' -and
-                    $null -ne [ShortcutHelper]::GetShellDisplayName("shell:AppsFolder\$shellPath")) {
-                    $shellPath = "shell:AppsFolder\$shellPath"
-                    Write-Log "Shell item drop : bare AUMID detected, prefixed to '$shellPath'" -Level Debug
-                }
-                $script:SuppressTargetSplit = $true
-                $textTarget.Text = $shellPath
-                $script:SuppressTargetSplit = $false
-                $appsPrefix = "shell:AppsFolder\"
+                Set-TargetText $shellPath
                 # The app's AUMID, when the box can hold it as it is : a generated one such as
                 # "{GUID}\App.exe" is left out, Windows gives the shortcut that one by itself
-                $appAumid = if ($shellPath.StartsWith($appsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { $shellPath.Substring($appsPrefix.Length) } else { '' }
+                $appsPrefix = "shell:AppsFolder\"
+                $appAumid = if ($shellPath.StartsWith($appsPrefix, [StringComparison]::OrdinalIgnoreCase)) { $shellPath.Substring($appsPrefix.Length) } else { '' }
                 if ($appAumid.Length -gt 0 -and $appAumid.Length -le 128 -and -not $script:AumidCleanRegex.IsMatch($appAumid)) {
                     $textAumid.Text = $appAumid
                     $script:AutoAumid = $appAumid
                     $script:AutoAumidTarget = $shellPath
                 }
-                if (-not (Test-StringEmpty $displayName)) {
-                    $textDescription.Text = $displayName
-                }
-                if (Test-IconSourceEmpty) {
-                    $radioIcon_TargetDefault.Checked = $true
-                }
+                if (-not (Test-StringEmpty $displayName)) { $textDescription.Text = $displayName }
+                if (Test-IconSourceEmpty) { $radioIcon_TargetDefault.Checked = $true }
             }
             'lnk' {
-                $name = Get-SafeFileName $displayName
-                $currentLnk = Get-CleanInput $textLnkPath.Text
-                if (Test-StringEmpty $currentLnk) {
-                    $hasExistingFields = -not (Test-StringEmpty (Get-CleanInput $textTarget.Text))
-                    if ($hasExistingFields) { $script:SuppressAutoFill = $true }
-                    try {
-                        $textLnkPath.Text = [IO.Path]::Combine([Environment]::GetFolderPath("Desktop"), "$name.lnk")
-                    }
-                    finally {
-                        if ($hasExistingFields) { $script:SuppressAutoFill = $false }
-                    }
+                if (Test-StringEmpty $textLnkPath.Text) {
+                    $script:SuppressAutoFill = -not (Test-StringEmpty $textTarget.Text)
+                    try { $textLnkPath.Text = [IO.Path]::Combine([Environment]::GetFolderPath("Desktop"), (Get-SafeFileName $displayName) + $(if ($script:IsUrlTarget) { '.url' } else { '.lnk' })) }
+                    finally { $script:SuppressAutoFill = $false }
                 }
-                if (Test-IconSourceEmpty) {
-                    $radioIcon_TargetDefault.Checked = $true
-                }
-            }
-            'workdir' {
-                Write-Log "Shell item drop on workdir zone ignored (virtual shell item has no working directory)" -Level Debug
+                if (Test-IconSourceEmpty) { $radioIcon_TargetDefault.Checked = $true }
             }
         }
     }
-    catch {
-        Write-Log "Shell item drop error : $($_.Exception.Message)" -Level Error
-    }
-    finally {
-        $form.UseWaitCursor = $false
-        $form.Cursor = [System.Windows.Forms.Cursors]::Default
-    }
+    catch { Write-Log "Shell item drop error : $($_.Exception.Message)" -Level Error }
+    finally { Set-BusyCursor $false }
 }
 
-# ── Make a control transparent to hit-testing (clicks pass through to parent) ──
+# -- Make a control transparent to hit-testing (clicks pass through to parent) --
 function Enable-HitTestPassThrough {
     param([System.Windows.Forms.Control]$Control)
     $script:HitTestPassThruControls.Add($Control)
@@ -3035,15 +2559,15 @@ function Request-CreateButtonUpdate {
     $script:CreateBtnDebounceTimer.Start()
 }
 
-# ── Trim whitespace and surrounding quotes from a string ──
+# -- Trim whitespace and surrounding quotes from a string --
 function Get-CleanInput {
     param([string]$Text)
     if (Test-StringEmpty $Text) { return "" }
     return $Text.Trim().Trim('"').Trim("'").Trim()
 }
 
-# ── The AUMID and the description to write : none from a field the target leaves disabled
-#    (a document has no AUMID, a .url neither, nor a description) ──
+# -- The AUMID and the description to write : none from a field the target leaves disabled
+#    (a document has no AUMID, a .url neither, nor a description) --
 function Get-ActiveAumid {
     if (-not $textAumid.Enabled) { return '' }
     return Get-CleanInput $textAumid.Text
@@ -3053,8 +2577,8 @@ function Get-ActiveDescription {
     return $textDescription.Text.Trim()
 }
 
-# ── A name usable as a file name, never empty : the characters a file name cannot hold are
-#    removed, as Explorer does ("Local Disk (C:)" gives "Local Disk (C)") ──
+# -- A name usable as a file name, never empty : the characters a file name cannot hold are
+#    removed, as Explorer does ("Local Disk (C:)" gives "Local Disk (C)") --
 function Get-SafeFileName {
     param([string]$Name)
     $clean = [regex]::Replace([regex]::Replace([string]$Name, '[\x00-\x1F<>:"/\\|?*]', ''), '\s{2,}', ' ').Trim()
@@ -3065,7 +2589,7 @@ function Get-SafeFileName {
     return $clean
 }
 
-# ── Name (without extension) of a shortcut to the target, as Explorer would name it ──
+# -- Name (without extension) of a shortcut to the target, as Explorer would name it --
 # A URL : its host. A shell item : the name the shell shows ("Calculator" for an
 # AppsFolder app). A folder : its whole name, a drive the shell's name ("Local Disk (C)").
 # A file : its name without extension.
@@ -3096,7 +2620,7 @@ function Get-TargetShortcutName {
     return Get-SafeFileName $name
 }
 
-# ── Name (without extension) of the pinned shortcut : the shortcut location's, else the target's ──
+# -- Name (without extension) of the pinned shortcut : the shortcut location's, else the target's --
 function Get-PinShortcutName {
     param([string]$LnkPath, [string]$TargetPath, [string]$Description)
     if (-not (Test-StringEmpty $LnkPath)) {
@@ -3149,146 +2673,103 @@ function Test-NtfsVolume {
     catch { return $true }
 }
 
-# Update NTFS warning in labelLnkInfo
+# -- Say when the destination cannot hold an embedded icon --
 function Update-NtfsWarning {
+    $warning = 'Destination has no NTFS streams - ADS icon embedding will fail.'
     $lnkPath = Get-CleanInput $textLnkPath.Text
-    if (Test-StringEmpty $lnkPath) {
-        if ($labelLnkInfo.Text -like "*NTFS*") { $labelLnkInfo.Text = "" }
-        return
-    }
-    if ($radioIcon_TargetDefault.Checked) {
-        if ($labelLnkInfo.Text -like "*NTFS*") { $labelLnkInfo.Text = "" }
-        return
-    }
-    $embedMode = $radioIcon_Base64.Checked -or ($radioIcon_AnyFile.Checked -and $radioEmbedIcon.Checked)
-    $hasIcon = if ($radioIcon_Base64.Checked) { -not (Test-StringEmpty $TextboxIcon_Base64.Text) }
-               else { -not (Test-StringEmpty (Get-CleanInput $iconPathTextbox.Text)) }
-    if ($embedMode -and $hasIcon -and -not (Test-NtfsVolume $lnkPath)) {
-        $labelLnkInfo.Text = "Destination has no NTFS streams - ADS icon embedding will fail."
+    $embeds  = ($radioIcon_Base64.Checked -or ($radioIcon_AnyFile.Checked -and $radioEmbedIcon.Checked)) -and -not (Test-IconSourceEmpty)
+    if ($embeds -and $lnkPath -ne '' -and -not (Test-NtfsVolume $lnkPath)) {
+        $labelLnkInfo.Text = $warning
         $labelLnkInfo.ForeColor = [System.Drawing.Color]::Red
     }
-    else {
-        if ($labelLnkInfo.Text -like "*NTFS*") { $labelLnkInfo.Text = "" }
+    elseif ($labelLnkInfo.Text -eq $warning) { $labelLnkInfo.Text = '' }
+}
+
+# -- A copy of an image that no file or stream holds any more, in 32 bits with transparency --
+function Copy-Bitmap {
+    param([System.Drawing.Image]$Image)
+    return New-Object System.Drawing.Bitmap($Image, $Image.Width, $Image.Height)
+}
+
+# -- The largest image of an ICO, or $null --
+# A PNG entry is read by itself : .NET Framework 2.0 to 3.5 cannot make an image of it
+function Get-IcoBitmap {
+    param([byte[]]$Bytes)
+    $bestSize = 0; $bestOffset = 0; $bestLength = 0
+    if ($Bytes.Length -lt 22) { return $null }
+    for ($entry = 6; $entry -lt 6 + 16 * [BitConverter]::ToUInt16($Bytes, 4) -and $entry + 16 -le $Bytes.Length; $entry += 16) {
+        # A size of 0 means 256
+        $size   = [Math]::Max($(if ($Bytes[$entry]) { [int]$Bytes[$entry] } else { 256 }), $(if ($Bytes[$entry + 1]) { [int]$Bytes[$entry + 1] } else { 256 }))
+        $length = [BitConverter]::ToUInt32($Bytes, $entry + 8)
+        $offset = [BitConverter]::ToUInt32($Bytes, $entry + 12)
+        if ($size -gt $bestSize -and $length -gt 4 -and $offset + $length -le $Bytes.Length) { $bestSize = $size; $bestOffset = [int]$offset; $bestLength = [int]$length }
+    }
+    if ($bestSize -eq 0) { return $null }
+    $stream = $null; $source = $null
+    try {
+        if ($Bytes[$bestOffset] -eq 0x89 -and $Bytes[$bestOffset + 1] -eq 0x50) {
+            $stream = New-Object System.IO.MemoryStream($Bytes, $bestOffset, $bestLength)
+            $source = New-Object System.Drawing.Bitmap($stream)
+        }
+        else {
+            $stream = New-Object System.IO.MemoryStream(,$Bytes)
+            $ico    = New-Object System.Drawing.Icon($stream, $bestSize, $bestSize)
+            $source = $ico.ToBitmap()
+            $ico.Dispose()
+        }
+        return Copy-Bitmap $source
+    }
+    finally {
+        if ($null -ne $source) { $source.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
     }
 }
 
-# ── Validate base64 string and return decoded bitmap or null ──
-function Test-Base64Image {
-    param([string]$Base64)
-    $ms = $null; $srcBmp = $null
+# -- The image in the bytes of an image file, an ICO included; $null for anything else --
+function Get-ImageBitmap {
+    param([byte[]]$Bytes)
+    $stream = $null; $source = $null
     try {
-        $clean = Get-CleanInput $Base64
-        if (Test-StringEmpty $clean) { return $null }
-        $bytes = [System.Convert]::FromBase64String($clean)
-        # Detect ICO format (magic bytes : 00 00 01 00)
-        $isIco = ($bytes.Length -ge 6 -and $bytes[0] -eq 0 -and $bytes[1] -eq 0 -and $bytes[2] -eq 1 -and $bytes[3] -eq 0)
-        if ($isIco) {
-            # Parse ICO directory to find the largest entry
-            $entryCount = [BitConverter]::ToInt16($bytes, 4)
-            $bestSize = 0; $bestOffset = -1; $bestLength = 0
-            for ($i = 0; $i -lt $entryCount; $i++) {
-                $entryBase = 6 + ($i * 16)
-                if ($entryBase + 16 -gt $bytes.Length) { break }
-                $w = $bytes[$entryBase]; $h = $bytes[$entryBase + 1]
-                # 0 means 256 in ICO spec
-                $realW = if ($w -eq 0) { 256 } else { [int]$w }
-                $realH = if ($h -eq 0) { 256 } else { [int]$h }
-                $dataSize   = [BitConverter]::ToInt32($bytes, $entryBase + 8)
-                $dataOffset = [BitConverter]::ToInt32($bytes, $entryBase + 12)
-                $dimension  = [Math]::Max($realW, $realH)
-                if ($dimension -gt $bestSize -and ($dataOffset + $dataSize) -le $bytes.Length) {
-                    $bestSize = $dimension; $bestOffset = $dataOffset; $bestLength = $dataSize
-                }
-            }
-            if ($bestOffset -lt 0) { return $null }
-            # PNG entries start with 89 50 4E 47, BMP entries start with 28 00 00 00
-            $isPng = ($bytes[$bestOffset] -eq 0x89 -and $bytes[$bestOffset + 1] -eq 0x50)
-            if ($isPng) {
-                $ms = New-Object System.IO.MemoryStream($bytes, $bestOffset, $bestLength)
-                $srcBmp = New-Object System.Drawing.Bitmap($ms)
-            }
-            else {
-                $ms = New-Object System.IO.MemoryStream(,$bytes)
-                $ico = New-Object System.Drawing.Icon($ms, $bestSize, $bestSize)
-                $srcBmp = $ico.ToBitmap()
-                $ico.Dispose()
-            }
-        }
-        else {
-            $ms = New-Object System.IO.MemoryStream(,$bytes)
-            $srcBmp = New-Object System.Drawing.Bitmap($ms)
-        }
-        $clone = New-Object System.Drawing.Bitmap($srcBmp.Width, $srcBmp.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        $g = [System.Drawing.Graphics]::FromImage($clone)
-        $g.Clear([System.Drawing.Color]::Transparent)
-        $g.DrawImage($srcBmp, 0, 0, $srcBmp.Width, $srcBmp.Height)
-        $g.Dispose()
-        return $clone
+        if ($Bytes.Length -ge 4 -and $Bytes[0] -eq 0 -and $Bytes[1] -eq 0 -and $Bytes[2] -eq 1 -and $Bytes[3] -eq 0) { return Get-IcoBitmap $Bytes }
+        $stream = New-Object System.IO.MemoryStream(,$Bytes)
+        $source = New-Object System.Drawing.Bitmap($stream)
+        return Copy-Bitmap $source
     }
     catch {
-        Write-Log "Test-Base64Image failed : $($_.Exception.Message)" -Level Debug
+        Write-Log "No image could be read : $($_.Exception.Message)" -Level Debug
         return $null
     }
     finally {
-        if ($null -ne $srcBmp) { try { $srcBmp.Dispose() } catch {} }
-        if ($null -ne $ms)     { try { $ms.Dispose() }     catch {} }
+        if ($null -ne $source) { $source.Dispose() }
+        if ($null -ne $stream) { $stream.Dispose() }
     }
 }
 
-# ── Load icon preview from file (image or executable) ──
+# -- The bytes of the image in the Base64 box ("data:image/png;base64," may come before it), or $null --
+function Get-Base64Bytes {
+    try { return ,[System.Convert]::FromBase64String(((Get-CleanInput $TextboxIcon_Base64.Text) -replace '^data:[^,]*,', '')) }
+    catch { return $null }
+}
+
+# -- Load icon preview from file (image or executable) --
 function Get-PreviewFromFile {
     param([string]$FilePath)
     try {
         if (-not [System.IO.File]::Exists($FilePath)) { return $null }
         $ext = [System.IO.Path]::GetExtension($FilePath).ToLower()
-        if ($script:ExeExtensions -contains $ext) {
-            $idx = $script:CurrentIconIndex
-            # Largest size in the PE table (a negative index is a resource ID). When the table
-            # gives none but the icon extracts, 48 px : the size the embedded icon gets then
-            # (GetMaxNativeSize), as PrivateExtractIcons scales to any size asked.
-            $nativeSizes = [IcoBuilder]::GetNativeSizes($FilePath, $idx)
-            if ($nativeSizes.Length -gt 0) {
-                $maxNative = $nativeSizes[$nativeSizes.Length - 1]
-            }
-            elseif ([IcoBuilder]::CanExtractIcon($FilePath, $idx)) {
-                $maxNative = 48
-            }
-            else {
-                $maxNative = 0
-            }
+        if ($script:ImageExtensions -contains $ext) { return Get-ImageBitmap ([System.IO.File]::ReadAllBytes($FilePath)) }
+        if ($script:ExeExtensions -notcontains $ext) { return $null }
+        # The largest size the icon was drawn at (a negative index is a resource ID). When the
+        # resources of the file give none but the icon extracts, 48 px : the size the embedded icon
+        # gets then, as PrivateExtractIcons scales to any size asked.
+        $idx = $script:CurrentIconIndex
+        if ([IcoBuilder]::CanExtractIcon($FilePath, $idx)) {
+            $bitmap = [IcoBuilder]::ExtractBitmapAtSize($FilePath, $idx, [IcoBuilder]::GetMaxNativeSize($FilePath, $idx))
             Write-Log "IcoBuilder diagnostic : $([IcoBuilder]::LastDiagnostic)" -Level Debug
-            if ($maxNative -le 0) {
-                # PE extraction failed, fallback to shell icon (handles .cpl and similar)
-                return [IconResolver]::ExtractShellIcon($FilePath)
-            }
-            return [IcoBuilder]::ExtractBitmapAtSize($FilePath, $idx, $maxNative)
+            if ($null -ne $bitmap) { return $bitmap }
         }
-        elseif ($script:ImageExtensions -contains $ext) {
-            $ms = $null; $srcBmp = $null
-            try {
-                $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-                $ms = New-Object System.IO.MemoryStream(,$bytes)
-                if ($ext -eq '.ico') {
-                    $ico = New-Object System.Drawing.Icon($ms, 256, 256)
-                    $srcBmp = $ico.ToBitmap()
-                    $ico.Dispose()
-                }
-                else {
-                    $srcBmp = New-Object System.Drawing.Bitmap($ms)
-                }
-                $clone = New-Object System.Drawing.Bitmap($srcBmp.Width, $srcBmp.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-                $g = [System.Drawing.Graphics]::FromImage($clone)
-                $g.Clear([System.Drawing.Color]::Transparent)
-                $g.DrawImage($srcBmp, 0, 0, $srcBmp.Width, $srcBmp.Height)
-                $g.Dispose()
-                return $clone
-            }
-            finally {
-                if ($null -ne $srcBmp) { try { $srcBmp.Dispose() } catch {} }
-                if ($null -ne $ms)     { try { $ms.Dispose() }     catch {} }
-            }
-        }
-        return $null
+        # Else the shell's icon (handles .cpl and similar)
+        return [IconResolver]::ExtractShellIcon($FilePath)
     }
     catch {
         Write-Log "Get-PreviewFromFile failed for '$FilePath' : $($_.Exception.Message)" -Level Debug
@@ -3296,53 +2777,31 @@ function Get-PreviewFromFile {
     }
 }
 
-# ── Build ICO bytes from the currently selected icon source ──
+# -- Build ICO bytes from the currently selected icon source --
 # An ICO (a .ico file, or Base64 of one, as an imported shortcut's icon) is kept as it is,
 # with every size it was drawn at; other images are rebuilt at the standard sizes. The bytes
 # are returned as one array (",") : PowerShell would otherwise send them one by one.
 function Get-IcoBytesFromCurrentSource {
     try {
-        if ($radioIcon_Base64.Checked) {
-            $clean = Get-CleanInput $TextboxIcon_Base64.Text
-            if (Test-StringEmpty $clean) { return $null }
-            $bytes = [System.Convert]::FromBase64String($clean)
-            if ([IcoBuilder]::IsValidIco($bytes)) { return ,$bytes }
-            return ,([IcoBuilder]::BuildFromBase64($clean))
-        }
+        $bytes = $null
+        if ($radioIcon_Base64.Checked) { $bytes = Get-Base64Bytes }
         else {
             $filePath = Get-CleanInput $iconPathTextbox.Text
             if (-not [System.IO.File]::Exists($filePath)) { return $null }
             $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
             if ($script:ExeExtensions -contains $ext) {
-                $result = [IcoBuilder]::BuildFromExecutableEx($filePath, $script:CurrentIconIndex)
+                $result = [IcoBuilder]::BuildFromExecutable($filePath, $script:CurrentIconIndex)
                 Write-Log "IcoBuilder diagnostic : $([IcoBuilder]::LastDiagnostic)" -Level Debug
                 if ($null -eq $result) { return $null }
                 return ,$result
             }
-            elseif ($script:ImageExtensions -contains $ext) {
-                $ms = $null; $bmp = $null; $ico = $null
-                try {
-                    $bytes = [System.IO.File]::ReadAllBytes($filePath)
-                    if ($ext -eq '.ico' -and [IcoBuilder]::IsValidIco($bytes)) { return ,$bytes }
-                    $ms = New-Object System.IO.MemoryStream(,$bytes)
-                    if ($ext -eq '.ico') {
-                        $ico = New-Object System.Drawing.Icon($ms, 256, 256)
-                        $bmp = $ico.ToBitmap()
-                    }
-                    else {
-                        $bmp = New-Object System.Drawing.Bitmap($ms)
-                    }
-                    $result = [IcoBuilder]::BuildFromBitmap($bmp)
-                    return ,$result
-                }
-                finally {
-                    if ($null -ne $ico) { try { $ico.Dispose() } catch {} }
-                    if ($null -ne $bmp) { try { $bmp.Dispose() } catch {} }
-                    if ($null -ne $ms)  { try { $ms.Dispose() }  catch {} }
-                }
-            }
+            if ($script:ImageExtensions -contains $ext) { $bytes = [System.IO.File]::ReadAllBytes($filePath) }
         }
-        return $null
+        if ($null -eq $bytes) { return $null }
+        if ([IcoBuilder]::IsValidIco($bytes)) { return ,$bytes }
+        $bitmap = Get-ImageBitmap $bytes
+        if ($null -eq $bitmap) { return $null }
+        try { return ,([IcoBuilder]::BuildFromBitmap($bitmap)) } finally { $bitmap.Dispose() }
     }
     catch {
         Write-Log "Get-IcoBytesFromCurrentSource failed : $($_.Exception.Message)" -Level Debug
@@ -3350,290 +2809,298 @@ function Get-IcoBytesFromCurrentSource {
     }
 }
 
-# ── Create a shortcut (.lnk or .url) from the current form fields ──
+# -- Take an icon that no file holds (a stream, an item of the shell) as the icon source, in Base64 --
+function Set-Base64IconSource {
+    param([byte[]]$IcoBytes)
+    $radioIcon_Base64.Checked = $true
+    $TextboxIcon_Base64.Text  = [System.Convert]::ToBase64String($IcoBytes)
+}
+function Set-BitmapIconSource {
+    param([System.Drawing.Bitmap]$Bitmap, [string]$Source)
+    if ($null -eq $Bitmap) {
+        Write-Log "No icon could be taken from $Source" -Level Warning
+        return $false
+    }
+    Write-Log "Icon taken from $Source : $($Bitmap.Width)x$($Bitmap.Height)"
+    try { Set-Base64IconSource ([IcoBuilder]::BuildFromBitmap($Bitmap)) } finally { $Bitmap.Dispose() }
+    return $true
+}
+# Takes the icon the registry gives a class of the shell ({CLSID}); $false when it gives none
+function Set-ClassIconSource {
+    param([string]$Clsid, [string]$Source)
+    $reference = [IconResolver]::GetClassIcon("CLSID\$Clsid")
+    if (Test-StringEmpty $reference) { return $false }
+    $icon = Split-IconReference $reference
+    Write-Log "  [$Source] $Clsid -> $($icon.Path) index $($icon.Index)" -Level Debug
+    return Set-ResolvedIconSource $icon.Path $icon.Index $Source
+}
+
+# -- A folder of its own for the shortcuts being made --
+function New-StagingDirectory {
+    $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'shortcuterie-' + [Guid]::NewGuid().ToString('N'))
+    return [IO.Directory]::CreateDirectory($path).FullName
+}
+function Remove-StagingDirectory {
+    param([string]$Path)
+    if ([IO.Path]::GetFileName($Path) -notmatch '^shortcuterie-[0-9a-f]{32}$') { return }
+    try { [IO.Directory]::Delete($Path, $true) }
+    catch { Write-Log "Staging folder kept : $($_.Exception.Message)" -Level Warning }
+}
+
+# -- The icon the fields give the shortcut --
+# Mode : 'default' (its target's), 'embed' (IcoBytes, an ICO) or 'standard' (File and Index)
+function Get-SelectedIcon {
+    param([bool]$AlwaysEmbed)
+    if ($radioIcon_TargetDefault.Checked -or (Test-IconSourceEmpty)) { return @{ Mode = 'default' } }
+    if ($AlwaysEmbed -or $radioIcon_Base64.Checked -or $radioEmbedIcon.Checked) {
+        $icoBytes = Get-IcoBytesFromCurrentSource
+        if ($null -eq $icoBytes -or $icoBytes.Length -eq 0) { throw 'The icon could not be built from the icon source.' }
+        return @{ Mode = 'embed'; IcoBytes = $icoBytes }
+    }
+    $iconFile = Get-CleanInput $iconPathTextbox.Text
+    if (-not [IO.File]::Exists($iconFile)) { throw "The icon file does not exist : $iconFile" }
+    return @{ Mode = 'standard'; File = $iconFile; Index = $script:CurrentIconIndex }
+}
+
+# -- Make the shortcut (.lnk or .url) the fields describe, for a file of that name --
+# Returns its icon, which Write-ShortcutFile embeds when it has to be. ForPin : an address gives a
+# shortcut that opens it, as the taskbar pins no .url.
 function New-ShortcutFromFields {
-    param([string]$OutputPath)
-    # Returns @{ IconMode; IcoBytes; IconFilePath; IconIndex } or $null on icon build failure
-    $targetPath   = Get-CleanInput $textTarget.Text
-    $userDesc     = Get-ActiveDescription
-    if (Test-StringEmpty $userDesc) { $userDesc = [IO.Path]::GetFileNameWithoutExtension($OutputPath) }
-    $userAumid    = Get-ActiveAumid
-    $useEmbed     = $radioIcon_Base64.Checked -or ($radioIcon_AnyFile.Checked -and $radioEmbedIcon.Checked)
-    $hasIcon      = if ($radioIcon_TargetDefault.Checked) { $false }
-                    elseif ($radioIcon_Base64.Checked) { -not (Test-StringEmpty $TextboxIcon_Base64.Text) }
-                    else { -not (Test-StringEmpty (Get-CleanInput $iconPathTextbox.Text)) }
-    $iconFilePath = Get-CleanInput $iconPathTextbox.Text
-    $iconIndex    = $script:CurrentIconIndex
-    # Resolve icon mode and data
-    $iconMode = 'default'
-    $icoBytes = $null
-    if ($hasIcon -and $useEmbed) {
-        $icoBytes = Get-IcoBytesFromCurrentSource
-        if ($null -eq $icoBytes -or $icoBytes.Length -eq 0) {
-            Write-Log "New-ShortcutFromFields : failed to build ICO bytes" -Level Error
-            return $null
-        }
-        $iconMode = 'embed'
+    param([string]$OutputPath, [string]$Name, [switch]$ForPin)
+    $target = Get-CleanInput $textTarget.Text
+    $icon   = Get-SelectedIcon ($ForPin -and $script:IsUrlTarget)
+    if ($script:IsUrlTarget -and -not $ForPin) {
+        [ShortcutHelper]::CreateUrlShortcut($OutputPath, $target, $icon.File, [int]$icon.Index)
+        return $icon
     }
-    elseif ($hasIcon) {
-        if (-not [IO.File]::Exists($iconFilePath)) {
-            Write-Log "New-ShortcutFromFields : icon file not found : $iconFilePath" -Level Error
-            return $null
-        }
-        $iconMode = 'standard'
-    }
-    Write-Log "New-ShortcutFromFields : $OutputPath | mode=$iconMode" -Level Debug
+    $data = New-Object ShortcutData
+    $data.Description = Get-ActiveDescription
+    $data.AppId       = Get-ActiveAumid
+    if ($icon.Mode -eq 'standard') { $data.IconPath = $icon.File; $data.IconIndex = $icon.Index }
+    $arguments = $textArgs.Text.Trim()
+    $cplItem   = $null
     if ($script:IsUrlTarget) {
-        $url = Get-CleanInput $targetPath
-        $urlIconFile = ''; $urlIconIndex = 0
-        if ($iconMode -eq 'standard') {
-            $urlIconFile  = $iconFilePath
-            $urlIconIndex = $iconIndex
+        # In quotes : Explorer cuts an address at a comma or an equals sign
+        $data.TargetPath = [IO.Path]::Combine($env:SystemRoot, 'explorer.exe')
+        $data.Arguments  = "`"$target`""
+        if ($icon.Mode -eq 'default') {
+            $iconIndex = 0
+            try { $data.IconPath = [ShortcutHelper]::GetUrlIcon($target, [ref]$iconIndex); $data.IconIndex = $iconIndex } catch {}
         }
-        New-UrlShortcut -FilePath $OutputPath -Url $url -IconFile $urlIconFile -IconIndex $urlIconIndex
-        Write-Log "URL shortcut written : $OutputPath -> $url"
     }
-    elseif ($script:IsShellTarget) {
-        $shellPath = Get-CleanInput $targetPath
-        switch ($iconMode) {
-            'embed' {
-                [ShortcutHelper]::CreateShellWithEmbeddedIcon($OutputPath, $shellPath, ([byte[]]$icoBytes), $userAumid, $userDesc)
-                Write-AdsIcon -FilePath $OutputPath -IcoBytes ([byte[]]$icoBytes)
-            }
-            'standard' {
-                [ShortcutHelper]::CreateShellWithStandardIcon($OutputPath, $shellPath, $iconFilePath, $iconIndex, $userAumid, $userDesc)
-            }
-            default {
-                [ShortcutHelper]::CreateShellWithStandardIcon($OutputPath, $shellPath, "", 0, $userAumid, $userDesc)
-            }
-        }
-        Write-Log "Shell shortcut written : $OutputPath -> $shellPath ($iconMode)"
-    }
+    elseif ($script:IsShellTarget) { $data.ShellPath = $target }
     else {
-        $arguments = $textArgs.Text.Trim()
-        $workDir   = Get-CleanInput $textWorkDir.Text
-        if ((Test-StringEmpty $workDir) -and (-not (Test-StringEmpty $targetPath)) -and [IO.File]::Exists($targetPath)) {
-            $workDir = [IO.Path]::GetDirectoryName($targetPath)
+        # A .cpl is made a shortcut to its Control Panel item, unless it is started with arguments
+        if ($target.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase) -and $arguments.Length -eq 0) { $cplItem = Resolve-CplControlPanelItem $target }
+        if ($null -ne $cplItem) {
+            $data.ShellPath = $cplItem.Path
+            if (Test-StringEmpty $data.Description) { $data.Description = $cplItem.Name }
+            if (Test-StringEmpty $data.AppId)       { $data.AppId = $cplItem.Path }
         }
-        switch ($iconMode) {
-            'embed' {
-                [ShortcutHelper]::CreateWithEmbeddedIcon($OutputPath, $targetPath, $arguments, ([byte[]]$icoBytes), $userAumid, $userDesc, $workDir)
-                Write-AdsIcon -FilePath $OutputPath -IcoBytes ([byte[]]$icoBytes)
-            }
-            'standard' {
-                [ShortcutHelper]::CreateWithStandardIcon($OutputPath, $targetPath, $arguments, $iconFilePath, $iconIndex, $userAumid, $userDesc, $workDir)
-            }
-            default {
-                [ShortcutHelper]::CreateWithStandardIcon($OutputPath, $targetPath, $arguments, "", 0, $userAumid, $userDesc, $workDir)
-            }
+        else {
+            $data.TargetPath = $target
+            $data.Arguments  = $arguments
+            $data.WorkingDirectory = Get-CleanInput $textWorkDir.Text
+            if ((Test-StringEmpty $data.WorkingDirectory) -and [IO.File]::Exists($target)) { $data.WorkingDirectory = [IO.Path]::GetDirectoryName($target) }
         }
-        Write-Log "Shortcut written : $OutputPath -> $targetPath ($iconMode)"
     }
-    return @{ IconMode = $iconMode; IcoBytes = $icoBytes; IconFilePath = $iconFilePath; IconIndex = $iconIndex }
+    if (Test-StringEmpty $data.Description) { $data.Description = $Name }
+    [ShortcutHelper]::Create($OutputPath, $data)
+    return $icon
 }
 
-# ── A shortcut to the Control Panel item of a .cpl, described and identified by that item ──
-# unless the Description or AUMID field says otherwise; the icon as the icon source sets it
-function New-CplItemShortcut {
-    param([string]$OutputPath, $CplItem)
-    $description = Get-ActiveDescription
-    if (Test-StringEmpty $description) { $description = $CplItem.Name }
-    $aumid = Get-ActiveAumid
-    if (Test-StringEmpty $aumid) { $aumid = $CplItem.Path }
-    $useEmbed = $radioIcon_Base64.Checked -or ($radioIcon_AnyFile.Checked -and $radioEmbedIcon.Checked)
-    $hasIcon  = -not $radioIcon_TargetDefault.Checked -and -not (Test-IconSourceEmpty)
-    if ($hasIcon -and $useEmbed) {
-        $icoBytes = Get-IcoBytesFromCurrentSource
-        if ($null -eq $icoBytes -or $icoBytes.Length -eq 0) {
-            throw 'The icon could not be built from the icon source.'
-        }
-        [ShortcutHelper]::CreateShellWithEmbeddedIcon($OutputPath, $CplItem.Path, ([byte[]]$icoBytes), $aumid, $description)
-        Write-AdsIcon -FilePath $OutputPath -IcoBytes ([byte[]]$icoBytes)
+# -- Put a shortcut made elsewhere in its place, its icon (IcoBytes, or $null) embedded --
+# An existing file is changed in place : it keeps its position on the desktop, its pin and its other
+# streams. Returns what Undo-ShortcutWrite and Remove-OldIconStream need, and whether it Changed.
+function Write-ShortcutFile {
+    param([string]$SourcePath, [byte[]]$IcoBytes, [string]$Path)
+    $write = @{ Path = $Path; Existed = [IO.File]::Exists($Path); Changed = $false; Content = $null; WriteTime = $null; Attributes = $null; OldStream = $null; NewStream = $null }
+    $streamName = $null
+    $ownIcon    = ''
+    if ($null -ne $IcoBytes) {
+        $streamName = [AdsHelper]::IconStreamName($IcoBytes)
+        $ownIcon    = "${Path}:$streamName"
     }
-    elseif ($hasIcon) {
-        [ShortcutHelper]::CreateShellWithStandardIcon($OutputPath, $CplItem.Path, (Get-CleanInput $iconPathTextbox.Text), $script:CurrentIconIndex, $aumid, $description)
+    if ($Path.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { [ShortcutHelper]::SetPlace($SourcePath, $Path, $ownIcon) }
+    $content = [IO.File]::ReadAllBytes($SourcePath)
+    if ($write.Existed) {
+        $write.Content   = [IO.File]::ReadAllBytes($Path)
+        $write.WriteTime = [IO.File]::GetLastWriteTimeUtc($Path)
+        $write.OldStream = Get-OwnIconStream $Path
+        # A read-only file refuses a change of its streams as well as of its content
+        $write.Attributes = [IO.File]::GetAttributes($Path)
+        [IO.File]::SetAttributes($Path, $write.Attributes -band -bnot [IO.FileAttributes]::ReadOnly)
     }
-    else {
-        [ShortcutHelper]::CreateShellWithStandardIcon($OutputPath, $CplItem.Path, "", 0, $aumid, $description)
-    }
-}
-
-# ── Point a shortcut whose icon lives in an alternate data stream to that icon in a stream of HostPath ──
-function Set-OwnAdsIcon {
-    param([string]$ShortcutPath, [string]$HostPath)
-    # Returns the icon bytes (the caller writes the stream), or $null when the icon is not in a stream
-    $adsIcon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($ShortcutPath))
-    if ($null -eq $adsIcon) { return $null }
-    $icoBytes = $null
-    foreach ($adsSource in @($adsIcon.HostPath, $ShortcutPath)) {
-        if ([IO.File]::Exists($adsSource)) {
-            $icoBytes = [AdsHelper]::ReadStream($adsSource, $adsIcon.StreamName)
-            if ($null -ne $icoBytes -and $icoBytes.Length -gt 0) { break }
-        }
-    }
-    if ($null -eq $icoBytes -or $icoBytes.Length -eq 0) { return $null }
-    $ownLocation = $HostPath + ':' + [ShortcutHelper]::IconStreamName($icoBytes)
-    if (-not [string]::Equals($adsIcon.HostPath + ':' + $adsIcon.StreamName, $ownLocation, [System.StringComparison]::OrdinalIgnoreCase)) {
-        [ShortcutHelper]::UpdateIconOnly($ShortcutPath, $ownLocation)
-    }
-    return ,$icoBytes
-}
-
-# Commits the pin list and its resolution cache : FavoritesResolve and Favorites, then
-# FavoritesVersion, then FavoritesChanges last (a DWORD that wraps around), the counter the
-# taskbar compares before re-reading its pins. Nothing is written when the list changed since
-# it was read (not all of explorer.exe's pin list saves take the mutex). When a write fails,
-# the values already written are put back; TaskbarPinStateUncertain tells when that failed too.
-function Save-ShortcuteriePinState {
-    param($RegistryKeyHandle, [byte[]]$FavoritesBlob, [byte[]]$FavoritesResolveBlob,
-          [byte[]]$ExpectedFavorites, [byte[]]$ExpectedResolve)
-    $script:TaskbarPinStateUncertain = $false
-    [TaskbarPinHelper]::ValidatePinState($FavoritesBlob, $FavoritesResolveBlob)
-    $option = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
-    $currentFavorites = $RegistryKeyHandle.GetValue('Favorites', $null, $option)
-    if ($null -eq $currentFavorites) { $currentFavorites = [byte[]]@(255) }
-    if (-not [TaskbarPinHelper]::BytesEqual($currentFavorites, $ExpectedFavorites) -or
-        -not [TaskbarPinHelper]::BytesEqual($RegistryKeyHandle.GetValue('FavoritesResolve', $null, $option), $ExpectedResolve)) {
-        throw 'The pin list changed after preparation; no registry value was written.'
-    }
-    $changes = [int]$RegistryKeyHandle.GetValue('FavoritesChanges', 0, $option)
-    $binary = [Microsoft.Win32.RegistryValueKind]::Binary
-    $dword = [Microsoft.Win32.RegistryValueKind]::DWord
-    $valuesToWrite = @(
-        @{ Name = 'FavoritesResolve'; Data = $FavoritesResolveBlob; Kind = $binary },
-        @{ Name = 'Favorites';        Data = $FavoritesBlob;        Kind = $binary },
-        @{ Name = 'FavoritesVersion'; Data = 3;                     Kind = $dword },
-        @{ Name = 'FavoritesChanges'; Data = [BitConverter]::ToInt32([BitConverter]::GetBytes([long]$changes + 1), 0); Kind = $dword })
-    $previousValues = @()
     try {
-        foreach ($valueToWrite in $valuesToWrite) {
-            $previousData = $RegistryKeyHandle.GetValue($valueToWrite.Name, $null, $option)
-            $previousValues += @{ Name = $valueToWrite.Name; Data = $previousData; Kind = $(if ($null -ne $previousData) { $RegistryKeyHandle.GetValueKind($valueToWrite.Name) }) }
-            $RegistryKeyHandle.SetValue($valueToWrite.Name, $valueToWrite.Data, $valueToWrite.Kind)
+        if (-not $write.Existed) { $write.Changed = $true; [IO.File]::WriteAllBytes($Path, $content) }
+        if ($null -ne $streamName -and [AdsHelper]::GetStreamLength($Path, $streamName) -ne $IcoBytes.Length) {
+            $write.Changed   = $true
+            $write.NewStream = $streamName
+            [AdsHelper]::WriteStream($Path, $streamName, $IcoBytes)
+            Write-Log "Icon embedded : ${Path}:$streamName ($($IcoBytes.Length) bytes)" -Level Debug
         }
-    } catch {
-        foreach ($previousValue in $previousValues) {
-            try {
-                if ($null -eq $previousValue.Data) { $RegistryKeyHandle.DeleteValue($previousValue.Name, $false) }
-                else { $RegistryKeyHandle.SetValue($previousValue.Name, $previousValue.Data, $previousValue.Kind) }
-            } catch { $script:TaskbarPinStateUncertain = $true }
-        }
-        throw
+        if ($write.Existed -and -not [TaskbarPinHelper]::IsSameShortcut($content, $write.Content)) { $write.Changed = $true; [AdsHelper]::WriteInPlace($Path, $content) }
     }
+    catch { Undo-ShortcutWrite $write; throw }
+    return $write
+}
+function Undo-ShortcutWrite {
+    param($Write)
+    if (-not $Write.Changed) { return }
+    try {
+        if (-not $Write.Existed) { [IO.File]::Delete($Write.Path); return }
+        [AdsHelper]::WriteInPlace($Write.Path, $Write.Content)
+        if ($null -ne $Write.NewStream) { [void][AdsHelper]::DeleteStream($Write.Path, $Write.NewStream) }
+        [IO.File]::SetLastWriteTimeUtc($Write.Path, $Write.WriteTime)
+        [IO.File]::SetAttributes($Write.Path, $Write.Attributes)
+    }
+    catch { Write-Log "The previous shortcut could not be put back : $($_.Exception.Message)" -Level Error }
 }
 
-function Assert-TaskbarPinHelper {
-    $helperType = 'TaskbarPinHelper' -as [Type]
-    $recordFormat = if ($null -ne $helperType) { $helperType.GetField('RecordFormat') }
-    if ($null -eq $recordFormat -or $recordFormat.GetValue($null) -ne 2) {
-        throw 'The loaded taskbar helper is incompatible. Open a new PowerShell session before pinning.'
-    }
+# -- The stream of its own a shortcut keeps its icon in, or $null --
+function Get-OwnIconStream {
+    param([string]$LnkPath)
+    if (-not $LnkPath.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    try { $icon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($LnkPath)) } catch { return $null }
+    if ($null -eq $icon -or -not [string]::Equals($icon.HostPath, $LnkPath, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    return $icon.StreamName
+}
+# Removes the icon an updated shortcut uses no more
+function Remove-OldIconStream {
+    param($Write)
+    if ($null -ne $Write.OldStream -and $Write.OldStream -ne (Get-OwnIconStream $Write.Path)) { [void][AdsHelper]::DeleteStream($Write.Path, $Write.OldStream) }
 }
 
-function Get-ShortcuteriePinValues {
+# -- The icon a shortcut keeps in an alternate data stream, or $null --
+# Read in the file its icon location names, else in the shortcut itself (a copy takes its streams along)
+function Read-AdsIcon {
+    param([string]$LnkPath)
+    $icon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($LnkPath))
+    if ($null -eq $icon) { return $null }
+    foreach ($hostPath in @($icon.HostPath, $LnkPath)) {
+        $icoBytes = [AdsHelper]::ReadStream($hostPath, $icon.StreamName)
+        if ($null -ne $icoBytes -and $icoBytes.Length -gt 0) { return ,$icoBytes }
+    }
+    return $null
+}
+# -- Host file and stream name of an icon location in a stream, or $null --
+function Split-AdsIconLocation {
+    param([string]$IconPath)
+    if (Test-StringEmpty $IconPath) { return $null }
+    if ([Environment]::ExpandEnvironmentVariables($IconPath) -match '^(.{3,}):([^\\/:]+)$') { return @{ HostPath = $Matches[1]; StreamName = $Matches[2] } }
+    return $null
+}
+
+# -- Everything the fields say about the shortcut, in one text --
+# The one of the file last read or written ($script:SavedFields) tells whether they changed since
+function Get-FieldsKey {
+    $icon = if ($radioIcon_TargetDefault.Checked) { 'default' }
+            elseif ($radioIcon_Base64.Checked)    { $TextboxIcon_Base64.Text }
+            else                                  { "$($iconPathTextbox.Text)|$($script:CurrentIconIndex)|$($radioEmbedIcon.Checked)" }
+    return [string]::Join("`n", @((Get-CleanInput $textLnkPath.Text), $textTarget.Text, $textArgs.Text, $textWorkDir.Text, $textDescription.Text, $textAumid.Text, $icon))
+}
+
+#region -- TASKBAR PIN -
+
+$script:TaskbandSubKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
+$script:TaskbarPinBusy = $false
+$script:PinListChanged = $false     # the pin list changed between its reading and its writing
+
+# The pin list in the taskbar's registry key, with the values it was read from
+function Read-TaskbarPinList {
     param($Key)
-    $option = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
-    $names = @($Key.GetValueNames())
-    foreach ($name in @('Favorites', 'FavoritesResolve')) {
-        if ($names -contains $name -and $Key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::Binary) {
-            throw "Invalid registry value kind : $name"
-        }
-    }
+    $option    = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
     $favorites = $Key.GetValue('Favorites', $null, $option)
-    $resolve = $Key.GetValue('FavoritesResolve', $null, $option)
-    if ($null -eq $favorites) {
-        $favorites = [byte[]]@(0xFF)
-    }
-    [TaskbarPinHelper]::CountEntries($favorites) | Out-Null
-    return @{ Favorites = $favorites; Resolve = $resolve }
+    $resolve   = $Key.GetValue('FavoritesResolve', $null, $option)
+    return @{ Favorites = $favorites; Resolve = $resolve; List = [TaskbarPinList]::Parse($favorites, $resolve) }
 }
 
-function Set-ShortcuteriePinState {
-    param($Key, [string]$Path, [string]$AppId, [byte[]]$Entry, [byte[]]$Record)
-    $script:TaskbarPinStateUncertain = $false
-    $values = Get-ShortcuteriePinValues $Key
-    $state = [TaskbarPinHelper]::PreparePinState($values.Favorites, $values.Resolve, $Path, $AppId, $Entry, $Record)
-    if ($state.Changed) {
-        Save-ShortcuteriePinState $Key $state.Favorites $state.Resolve $values.Favorites $values.Resolve
+# True when the taskbar shows a pin of this shortcut file, or one under this AppID. WhenUnreadable
+# is the answer when the pin list cannot be read.
+function Test-TaskbarPin {
+    param([string]$Path, [string]$AppId, [bool]$WhenUnreadable)
+    # No pinned file, no pin : the list is read only when the file is there
+    if (-not [IO.File]::Exists($Path)) { $Path = '' }
+    if ($Path -eq '' -and $AppId -eq '') { return $false }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:TaskbandSubKey, $false)
+        if ($null -eq $key) { return $WhenUnreadable }
+        $list = (Read-TaskbarPinList $key).List
+        return $list.IsActive($list.IndexOfPath($Path)) -or $list.IsActive($list.IndexOfAppId($AppId))
+    }
+    catch { return $WhenUnreadable }
+    finally { if ($null -ne $key) { $key.Close() } }
+}
+
+# The pin list about to be changed. One in a form unknown here is left alone : that of a later
+# version of Windows, or one in which Windows reads more pins. The pins a damaged one lists no more
+# are added back from the shortcuts of the TaskBar folder, where Windows keeps one for each.
+function Open-TaskbarPinList {
+    param($Key)
+    $state = Read-TaskbarPinList $Key
+    $list  = $state.List
+    $windowsCount = [TaskbarPinHelper]::CountPinnedItems()
+    if ($Key.GetValue('FavoritesVersion', 0) -gt 3 -or $windowsCount -gt $list.Count) { throw 'Windows keeps its pin list in a form unknown here : nothing was written.' }
+    $state.WindowsReadsIt = $windowsCount -eq $list.ActiveCount
+    if ($list.WasDamaged) {
+        Write-Log "The pin list is damaged : $($list.Count) pins could be read" -Level Warning
+        foreach ($file in @([IO.Directory]::GetFiles($script:TaskbarPinDir, '*.lnk') | Sort-Object { [IO.File]::GetCreationTimeUtc($_) })) {
+            if ($list.IndexOfPath($file) -ge 0) { continue }
+            $appId = [TaskbarPinHelper]::GetShortcutAppId($file)
+            if ($appId -eq '') { $appId = (Get-PinAppId $file).AppId }
+            if ($appId -ne '') { [void]$list.Add([TaskbarPinHelper]::CreateEntry($file, $appId)); Write-Log "Listed again : $file" }
+        }
     }
     return $state
 }
 
-function Test-CurrentTaskbarPin {
-    param([string]$Path, [switch]$PreserveOnReadFailure)
-    $key = $null
-    # No pinned file, no pin : the pin list is read only when the file is there
-    if (-not [IO.File]::Exists($Path)) { return $false }
+# Writes the pin list : its two values, FavoritesVersion, then FavoritesChanges last, the counter the
+# taskbar compares before it reads its pins again (a DWORD that wraps around). The records go before
+# the entries, which never get fewer here : Windows drops the pins of a list that has fewer records
+# than entries, even for an instant. Nothing is written when either value changed since it was read
+# (explorer.exe does not always hold the mutex); everything is put back, last value first, when one
+# cannot be written, or when Windows read the whole list before and does not read the whole new one.
+# Returns $false when there was nothing to write.
+function Save-TaskbarPinList {
+    param($Key, $State)
+    $favorites = $State.List.Favorites
+    $resolve   = $State.List.Resolve
+    if ([TaskbarPinHelper]::BytesEqual($favorites, $State.Favorites) -and [TaskbarPinHelper]::BytesEqual($resolve, $State.Resolve)) { return $false }
+    $current = Read-TaskbarPinList $Key
+    if (-not [TaskbarPinHelper]::BytesEqual($current.Favorites, $State.Favorites) -or -not [TaskbarPinHelper]::BytesEqual($current.Resolve, $State.Resolve)) {
+        $script:PinListChanged = $true
+        throw 'The pin list keeps changing : nothing was written.'
+    }
+    $binary = [Microsoft.Win32.RegistryValueKind]::Binary
+    $dword  = [Microsoft.Win32.RegistryValueKind]::DWord
+    $changes = [int]$Key.GetValue('FavoritesChanges', 0)
+    $values = @(
+        @{ Name = 'FavoritesResolve'; Data = $resolve;   Kind = $binary },
+        @{ Name = 'Favorites';        Data = $favorites; Kind = $binary },
+        @{ Name = 'FavoritesVersion'; Data = 3;          Kind = $dword },
+        @{ Name = 'FavoritesChanges'; Data = [BitConverter]::ToInt32([BitConverter]::GetBytes([long]$changes + 1), 0); Kind = $dword })
+    $previousValues = @()
     try {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband', $false)
-        if ($null -eq $key) {
-            throw 'The current pin list could not be read.'
+        foreach ($value in $values) {
+            $data = $Key.GetValue($value.Name, $null)
+            $previousValues += @{ Name = $value.Name; Data = $data; Kind = $(if ($null -ne $data) { $Key.GetValueKind($value.Name) }) }
+            $Key.SetValue($value.Name, $value.Data, $value.Kind)
         }
-        $values = Get-ShortcuteriePinValues $key
-        return [TaskbarPinHelper]::IsActivePath($values.Favorites, $Path)
-    } catch {
-        return [bool]$PreserveOnReadFailure
-    } finally {
-        if ($null -ne $key) {
-            $key.Close()
+        if ($State.WindowsReadsIt -and [TaskbarPinHelper]::CountPinnedItems() -lt $State.List.ActiveCount) { throw 'Windows does not read the whole new pin list : the previous one was put back.' }
+    }
+    catch {
+        [array]::Reverse($previousValues)
+        foreach ($value in $previousValues) {
+            try {
+                if ($null -eq $value.Data) { $Key.DeleteValue($value.Name, $false) }
+                else { $Key.SetValue($value.Name, $value.Data, $value.Kind) }
+            }
+            catch { Write-Log "$($value.Name) could not be put back : $($_.Exception.Message)" -Level Error }
         }
+        throw
     }
-}
-
-# True when the taskbar holds a pin of Shortcuterie itself, found by its AppID whatever the
-# pinned file's name; also when the pin list cannot be read (nothing is removed then).
-function Test-OwnTaskbarPin {
-    $key = $null
-    try {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband', $false)
-        if ($null -eq $key) {
-            throw 'The current pin list could not be read.'
-        }
-        $favorites = (Get-ShortcuteriePinValues $key).Favorites
-        $index = [TaskbarPinHelper]::FindEntryByAppId($favorites, $script:AppId)
-        return $index -ge 0 -and -not [TaskbarPinHelper]::IsRetiredEntry([TaskbarPinHelper]::GetEntry($favorites, $index))
-    } catch {
-        return $true
-    } finally {
-        if ($null -ne $key) {
-            $key.Close()
-        }
-    }
-}
-
-function New-PinStagingDirectory {
-    $path = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'shortcuterie-pin-' + [Guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($path) | Out-Null
-    return $path
-}
-
-function Remove-PinStagingDirectory {
-    param([string]$Path)
-    if ([string]::IsNullOrEmpty($Path)) {
-        return
-    }
-    $resolvedPath = [IO.Path]::GetFullPath($Path)
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    if (-not $resolvedPath.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($resolvedPath) -notmatch '^shortcuterie-pin-[0-9a-f]{32}$') {
-        throw 'The pin staging directory is outside its permitted scope.'
-    }
-    if ([IO.Directory]::Exists($resolvedPath)) {
-        Remove-Item -LiteralPath $resolvedPath -Recurse -Force
-    }
-}
-
-function Restore-ShortcuteriePinFile {
-    param([string]$Path, [bool]$ExistedBefore, [byte[]]$OriginalBytes, [DateTime]$OriginalWriteTime, [byte[]]$ExpectedBytes)
-    if ($null -ne $ExpectedBytes -and [IO.File]::Exists($Path) -and
-        -not [TaskbarPinHelper]::BytesEqual([IO.File]::ReadAllBytes($Path), $ExpectedBytes)) {
-        throw 'The shortcut changed outside this transaction; it was kept.'
-    }
-    if ($ExistedBefore) {
-        [TaskbarPinHelper]::WriteInPlace($Path, $OriginalBytes) | Out-Null
-        [IO.File]::SetLastWriteTimeUtc($Path, $OriginalWriteTime)
-    } elseif ([IO.File]::Exists($Path)) {
-        [IO.File]::Delete($Path)
-    }
+    return $true
 }
 
 # True when Windows' application resolver answers (it gives a shortcut to explorer.exe its
@@ -3644,390 +3111,343 @@ function Test-AppResolver {
     if ($null -eq $script:AppResolverAnswers) {
         $probe = [IO.Path]::Combine($Directory, 'resolver-probe.lnk')
         try {
-            [ShortcutHelper]::CreateWithStandardIcon($probe, [IO.Path]::Combine($env:SystemRoot, 'explorer.exe'), '', '', 0, '', '')
-            $script:AppResolverAnswers = -not (Test-StringEmpty ([TaskbarPinHelper]::GetShortcutAppId($probe)))
-        } catch {
-            $script:AppResolverAnswers = $false
-        } finally {
-            try { [IO.File]::Delete($probe) } catch {}
+            [ShortcutHelper]::Create($probe, (New-Object ShortcutData -Property @{ TargetPath = [IO.Path]::Combine($env:SystemRoot, 'explorer.exe') }))
+            $script:AppResolverAnswers = [TaskbarPinHelper]::GetShortcutAppId($probe) -ne ''
         }
+        catch { $script:AppResolverAnswers = $false }
         if (-not $script:AppResolverAnswers) { Write-Log "Windows' application resolver does not answer : no AppID is written in pinned shortcuts" -Level Warning }
     }
     return $script:AppResolverAnswers
 }
 
-# The AppID a shortcut is pinned under : the one Windows gives it, else (FromWindows false) its
-# AUMID, its target with its arguments (two shortcuts to control.exe are two items), its shell
-# item or its name; a .cpl's Control Panel item when it has one.
+# The AppID of the application a shortcut opens in place of its target, '' for an ordinary shortcut :
+# a Store application started through Explorer or its execution alias, the one that replaces a
+# program of Windows (Notepad, Calculator), the Control Panel. Its windows have this AppID whatever
+# starts them : a pin under another one would stay off beside them.
+function Get-OpenedAppId {
+    param([string]$LnkPath)
+    $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+    if (-not $target.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { return '' }
+    $arguments = [ShortcutHelper]::GetArguments($LnkPath).Trim()
+    $program   = [IO.Path]::GetFileName($target)
+    $aliasDir  = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'Microsoft\WindowsApps')
+    $appId     = ''
+    if (-not $target.StartsWith("$env:SystemRoot\", [StringComparison]::OrdinalIgnoreCase)) {
+        if ($arguments -eq '') { $appId = [TaskbarPinHelper]::GetAliasAppId($target) }
+    }
+    elseif ($arguments -ne '') {
+        if ($program -eq 'explorer.exe' -and $arguments -match '^"?shell:AppsFolder\\([^"]+)"?$') { $appId = $Matches[1] }
+    }
+    elseif ($program -eq 'control.exe') { return 'Microsoft.Windows.ControlPanel' }
+    elseif ($program -eq 'calc.exe') { $appId = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
+    else {
+        # Windows 11 redirects Notepad to the execution alias of the same name, when the user has it
+        $optionsKey = "HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$program"
+        for ($i = 0; $appId -eq '' -and $null -ne ($path = [Microsoft.Win32.Registry]::GetValue("$optionsKey\$i", 'FilterFullPath', $null)); $i++) {
+            if ($path -eq $target -and [Microsoft.Win32.Registry]::GetValue("$optionsKey\$i", 'AppExecutionAliasRedirect', 0) -eq 1) { $appId = [TaskbarPinHelper]::GetAliasAppId([IO.Path]::Combine($aliasDir, $program)) }
+        }
+    }
+    # An application that is not installed opens nothing : the program itself starts
+    if ($appId -eq '' -or $null -eq [ShortcutHelper]::GetShellDisplayName("shell:AppsFolder\$appId")) { return '' }
+    return $appId
+}
+
+# The AppID a shortcut is pinned under, '' for a damaged one, and where it comes from (Source) :
+#   Own     : the shortcut carries it;
+#   Opened  : it is that of the application it opens in place of its target;
+#   Windows : Windows gives it;
+#   Item    : its target with its arguments (two shortcuts to control.exe are two items) or the
+#             item of the shell it points to; for a .cpl, its Control Panel item.
 function Get-PinAppId {
     param([string]$LnkPath)
-    $appId = [TaskbarPinHelper]::GetShortcutAppId($LnkPath)
-    if (-not (Test-StringEmpty $appId)) {
-        return @{ AppId = $appId; FromWindows = $true }
-    }
-    foreach ($resolver in @(
-        { [ShortcutHelper]::GetAppUserModelId($LnkPath) },
-        {
-            $target = [ShortcutHelper]::GetTargetPath($LnkPath)
-            $arguments = [ShortcutHelper]::GetArguments($LnkPath)
-            if (-not (Test-StringEmpty $target) -and -not (Test-StringEmpty $arguments)) { "$target $arguments" } else { $target }
-        },
-        { [ShortcutHelper]::GetParsedDisplayName($LnkPath) },
-        { [IO.Path]::GetFileNameWithoutExtension($LnkPath) }
-    )) {
-        try {
-            $appId = & $resolver
-        } catch {}
-        if (-not (Test-StringEmpty $appId)) {
-            break
-        }
-    }
-    if (-not (Test-StringEmpty $appId) -and $appId.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase)) {
-        $cplItem = Resolve-CplControlPanelItem $appId
-        if ($null -ne $cplItem) {
-            $appId = $cplItem.Path
-        }
-    }
-    return @{ AppId = $appId; FromWindows = $false }
-}
-
-# Pin or update a shortcut with a complete resolution cache.
-function Invoke-TaskbarPin {
-    param([string]$LnkPath)
-    if ($script:TaskbarPinBusy) {
-        return $false
-    }
-    Assert-TaskbarPinHelper
-    $taskBarDir = [IO.Path]::Combine($env:APPDATA, 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
-    $regSubKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
-    if (-not [IO.Directory]::Exists($taskBarDir)) {
-        Write-Log "Taskbar pin directory not found : $taskBarDir" -Level Error
-        return $false
-    }
-    $mutexAcquired = [TaskbarPinHelper]::AcquirePinMutex(5000)
-    if (-not $mutexAcquired) {
-        Write-Log 'Pin mutex timeout' -Level Error
-        return $false
-    }
-    $script:TaskbarPinBusy = $true
-    $key = $null
-    $stageDirectory = $null
-    $destLnk = $null
-    $originalBytes = $null
-    $previousWriteTime = [DateTime]::MinValue
-    $previousIcon = $null
-    $streamName = $null
-    $destFileExists = $false
-    $fileWritten = $false
-    $committed = $false
-    $fileOwnershipUncertain = $false
-    $rollbackExpectedBytes = $null
-    $script:TaskbarPinStateUncertain = $false
-    $state = $null
-    $shortcutChanged = $false
-    $destinationActive = $false
-    $pinConfigKey = $null
     try {
-        try {
-            $pinConfigKey = (Get-CleanInput $textTarget.Text) + '|' + (Get-CleanInput $textLnkPath.Text)
-            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($regSubKey, $true)
-            if ($null -eq $key) {
-                throw 'Cannot open Taskband registry key for writing.'
-            }
-            $values = Get-ShortcuteriePinValues $key
-            $favBlob = $values.Favorites
-            $pinAppId = Get-PinAppId $LnkPath
-            $appId = $pinAppId.AppId
-            if (Test-StringEmpty $appId) {
-                throw 'The shortcut has no usable application identity.'
-            }
-            $pinIndex = [TaskbarPinHelper]::FindEntryByAppId($favBlob, $appId)
-            if ($pinIndex -ge 0) {
-                $pinnedEntry = [TaskbarPinHelper]::GetEntry($favBlob, $pinIndex)
-                if (-not [TaskbarPinHelper]::IsRetiredEntry($pinnedEntry)) {
-                    $path = [TaskbarPinHelper]::GetEntryPath($pinnedEntry)
-                    if (-not (Test-StringEmpty $path) -and $path.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($path)) {
-                        $destLnk = $path
-                    }
-                }
-            }
-            if ($null -eq $destLnk) {
-                # A name used by another application's pin, or by a .lnk whose AppID cannot be read,
-                # gets ' (2)', ' (3)'..., as Windows does : it never writes over another file.
-                $destLnk = [IO.Path]::Combine($taskBarDir, [IO.Path]::GetFileName($LnkPath))
-                for ($nameSuffix = 2; [IO.File]::Exists($destLnk); $nameSuffix++) {
-                    $existingAppId = (Get-PinAppId $destLnk).AppId
-                    if (-not (Test-StringEmpty $existingAppId) -and [string]::Equals($existingAppId, $appId, [StringComparison]::OrdinalIgnoreCase)) {
-                        break
-                    }
-                    $destLnk = [IO.Path]::Combine($taskBarDir, [IO.Path]::GetFileNameWithoutExtension($LnkPath) + " ($nameSuffix).lnk")
-                }
-            }
-            if (-not [string]::Equals([IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($destLnk)), [IO.Path]::GetFullPath($taskBarDir), [StringComparison]::OrdinalIgnoreCase)) {
-                throw 'A pinned shortcut must stay directly in the TaskBar directory.'
-            }
-            $destinationActive = [TaskbarPinHelper]::IsActivePath($favBlob, $destLnk)
-            $destFileExists = [IO.File]::Exists($destLnk)
-            if ($destFileExists) {
-                $originalBytes = [IO.File]::ReadAllBytes($destLnk)
-                $previousWriteTime = [IO.File]::GetLastWriteTimeUtc($destLnk)
-                try {
-                    $previousIcon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($destLnk))
-                } catch {}
-            }
-            $stageDirectory = New-PinStagingDirectory
-            $stagedLnk = [IO.Path]::Combine($stageDirectory, [IO.Path]::GetFileName($destLnk))
-            [IO.File]::Copy($LnkPath, $stagedLnk)
-            # Windows gives no AppID of its own to a shortcut to a .cpl, a script, a document or a
-            # folder, and lends the AppID a shortcut carries to every shortcut to the same item,
-            # the pinned one included. The pinned copy carries the AppID its pin is listed under,
-            # as its own : the taskbar, which recomputes it when the shortcut changes, would
-            # otherwise find none and drop the pin. A program whose AppID Windows computes keeps
-            # Windows' form.
-            if ((Test-StringEmpty ([ShortcutHelper]::GetAppUserModelId($stagedLnk))) -and (Test-AppResolver $stageDirectory)) {
-                $keepWindowsForm = $false
-                if ($pinAppId.FromWindows) {
-                    $stagedTargetExt = ''
-                    try { $stagedTargetExt = [IO.Path]::GetExtension([ShortcutHelper]::GetTargetPath($stagedLnk)) } catch {}
-                    $keepWindowsForm = ($stagedTargetExt -eq '.exe' -or $stagedTargetExt -eq '.com') -and
-                        -not ($destFileExists -and [string]::Equals([ShortcutHelper]::GetAppUserModelId($destLnk), $appId, [StringComparison]::OrdinalIgnoreCase))
-                }
-                if (-not $keepWindowsForm) {
-                    [ShortcutHelper]::SetAppUserModelId($stagedLnk, $appId)
-                }
-            }
-            $icoBytes = Set-OwnAdsIcon $stagedLnk $destLnk
-            # A shortcut keeps 259 characters of icon location : the pinned path plus ":icon-XXXXXXXX.ico"
-            if ($null -ne $icoBytes -and $destLnk.Length + 18 -gt $script:MaxTargetPath) {
-                throw "The pinned shortcut's name is too long for its embedded icon : $([IO.Path]::GetFileName($destLnk))"
-            }
-            $stagedBytes = [IO.File]::ReadAllBytes($stagedLnk)
-            $ownedWrite = [TaskbarPinHelper]::WriteOwnedFile($destLnk, $stagedBytes, $destFileExists, $originalBytes)
-            $fileWritten = $ownedWrite.Created -or $ownedWrite.Changed
-            $rollbackExpectedBytes = $ownedWrite.ExpectedBytes
-            $fileOwnershipUncertain = $ownedWrite.Uncertain
-            if ($null -ne $ownedWrite.Error) {
-                throw $ownedWrite.Error
-            }
-            $shortcutChanged = $ownedWrite.Changed
-            if ($null -ne $icoBytes) {
-                $streamName = [ShortcutHelper]::IconStreamName($icoBytes)
-                if ([AdsHelper]::GetStreamLength($destLnk, $streamName) -ne $icoBytes.Length) {
-                    Write-AdsIcon -FilePath $destLnk -IcoBytes $icoBytes
-                    $shortcutChanged = $true
-                }
-            }
-            if ($destFileExists -and $shortcutChanged) {
-                [TaskbarPinHelper]::KeepNewWriteTime($destLnk, $previousWriteTime)
-            }
-            $destAppId = [TaskbarPinHelper]::GetShortcutAppId($destLnk)
-            if (-not (Test-StringEmpty $destAppId)) {
-                $appId = $destAppId
-            }
-            $blobEntry = [TaskbarPinHelper]::GetBlobEntryEx($destLnk, $appId)
-            if ($null -eq $blobEntry) {
-                $blobEntry = [TaskbarPinHelper]::GetBlobEntryFs($destLnk, $appId)
-            }
-            $record = [TaskbarPinHelper]::GetEntryResolveRecord($blobEntry)
-            $state = Set-ShortcuteriePinState $key $destLnk $appId $blobEntry $record
-            $committed = $true
-        } catch {
-            if ($fileWritten -and -not $committed -and -not $script:TaskbarPinStateUncertain -and -not $fileOwnershipUncertain) {
-                try {
-                    Restore-ShortcuteriePinFile $destLnk $destFileExists $originalBytes $previousWriteTime $rollbackExpectedBytes
-                } catch {
-                    Write-Log "Pinned shortcut rollback failed : $($_.Exception.Message)" -Level Error
-                }
-            }
-            throw
-        } finally {
-            if ($null -ne $key) {
-                $key.Close()
-                $key = $null
-            }
-            [TaskbarPinHelper]::ReleasePinMutex()
-            $mutexAcquired = $false
+        $appId = [string][ShortcutHelper]::GetAppUserModelId($LnkPath)
+        if ($appId -ne '') { return @{ AppId = $appId; Source = 'Own' } }
+        $appId = Get-OpenedAppId $LnkPath
+        if ($appId -ne '') { return @{ AppId = $appId; Source = 'Opened' } }
+        $appId = [TaskbarPinHelper]::GetShortcutAppId($LnkPath)
+        if ($appId -ne '') { return @{ AppId = $appId; Source = 'Windows' } }
+        $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+        if ($target -eq '') { $appId = [TaskbarPinHelper]::GetItemAppId($LnkPath) }
+        else { $appId = "$target $([ShortcutHelper]::GetArguments($LnkPath))".Trim() }
+        if ($appId.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase)) {
+            $cplItem = Resolve-CplControlPanelItem $appId
+            if ($null -ne $cplItem) { $appId = $cplItem.Path }
         }
-        if ($state.Changed) {
-            [TaskbarPinHelper]::SendPinNotify()
-        }
-        if ($destinationActive -and $shortcutChanged) {
-            [TaskbarPinHelper]::NotifyShortcutChanged($destLnk)
-        }
-        # The icon stream the pinned shortcut no longer uses is removed.
-        if ($null -ne $previousIcon -and $previousIcon.StreamName -ne $streamName -and
-            [string]::Equals($previousIcon.HostPath, $destLnk, [StringComparison]::OrdinalIgnoreCase)) {
-            try {
-                $currentIcon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($destLnk))
-                $oldStreamIsUsed = $null -ne $currentIcon -and $currentIcon.StreamName -eq $previousIcon.StreamName -and
-                    [string]::Equals($currentIcon.HostPath, $destLnk, [StringComparison]::OrdinalIgnoreCase)
-                if (-not $oldStreamIsUsed) {
-                    $null = [AdsHelper]::DeleteStream($destLnk, $previousIcon.StreamName)
-                }
-            } catch {
-                Write-Log "Pinned icon stream kept : $($_.Exception.Message)" -Level Warning
-            }
-        }
-        $script:LastPinnedTaskbarFile = [IO.Path]::GetFileName($destLnk)
-        $script:LastPinnedConfigKey = $pinConfigKey
-        Write-Log "Taskbar pin has a complete resolution cache : $destLnk" -Level Info
-        return $true
-    } catch {
-        Write-Log "Taskbar pin failed : $($_.Exception.Message)" -Level Error
-        return $false
-    } finally {
-        if ($null -ne $key) {
-            $key.Close()
-        }
-        if ($mutexAcquired) {
-            [TaskbarPinHelper]::ReleasePinMutex()
-        }
-        $script:TaskbarPinBusy = $false
-        try {
-            Remove-PinStagingDirectory $stageDirectory
-        } catch {
-            Write-Log "Pin staging cleanup failed : $($_.Exception.Message)" -Level Warning
-        }
+        return @{ AppId = $appId; Source = 'Item' }
+    }
+    catch {
+        Write-Log "Shortcut that cannot be read : $LnkPath ($($_.Exception.Message))" -Level Warning
+        return @{ AppId = ''; Source = '' }
     }
 }
 
-# ── The icon Windows gives a shortcut to the target that has no icon of its own, or $null ──
+# True when two shortcuts are the same item of the taskbar : they have the same AppID or, without one
+# of their own, start the same thing (quotes around the arguments change the AppID Windows gives)
+function Test-SamePinnedItem {
+    param([string]$LnkPath, [string]$OtherLnkPath)
+    $pin = Get-PinAppId $LnkPath; $other = Get-PinAppId $OtherLnkPath
+    if ($pin.AppId -eq '' -or $other.AppId -eq '') { return $false }
+    if ($pin.AppId -eq $other.AppId) { return $true }
+    if ($pin.Source -eq 'Own' -or $other.Source -eq 'Own') { return $false }
+    $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+    return $target -ne '' -and $target -eq [ShortcutHelper]::GetTargetPath($OtherLnkPath) -and
+        [ShortcutHelper]::GetArguments($LnkPath).Trim(' ', '"') -ceq [ShortcutHelper]::GetArguments($OtherLnkPath).Trim(' ', '"')
+}
+
+# False when what a shortcut starts is gone. True for an item of the shell, a network path (a server
+# may be out of reach) and a drive that is not there.
+function Test-ShortcutTarget {
+    param([string]$LnkPath)
+    $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+    if ($target -eq '' -or $target.StartsWith('\\') -or [IO.File]::Exists($target) -or [IO.Directory]::Exists($target)) { return $true }
+    return -not [IO.Directory]::Exists([IO.Path]::GetPathRoot($target))
+}
+
+# The file of the TaskBar folder for a new pin : the shortcut's name when it is free, when its file is
+# this item's or, with MayReplace, when it is that of a dead pin (its target is gone, or it is damaged
+# and listed under no AppID); else ' (2)', ' (3)'..., as Windows does. The shortcut of another
+# application is never written over.
+function Get-NewPinPath {
+    param([string]$LnkPath, $PinList, [bool]$MayReplace)
+    $name = [IO.Path]::GetFileNameWithoutExtension($LnkPath)
+    $path = [IO.Path]::Combine($script:TaskbarPinDir, "$name.lnk")
+    for ($suffix = 2; [IO.File]::Exists($path); $suffix++) {
+        $index = $PinList.IndexOfPath($path)
+        if ($MayReplace -or -not $PinList.IsActive($index)) {
+            if (Test-SamePinnedItem $LnkPath $path) { break }
+            if ((Get-PinAppId $path).AppId -ne '') { if (-not (Test-ShortcutTarget $path)) { break } }
+            elseif (-not $PinList.IsActive($index) -or [TaskbarPinHelper]::GetEntryAppId($PinList.GetEntry($index)) -eq '') { break }
+        }
+        $path = [IO.Path]::Combine($script:TaskbarPinDir, "$name ($suffix).lnk")
+    }
+    return $path
+}
+
+# One try at pinning a shortcut, or at updating its pin. The pinned file is put back, or removed, when
+# the pin list cannot be written. Returns the file (Path, Write), whether the list changed and whether
+# the taskbar has to read the shortcut again (NeedsReload).
+function Set-TaskbarPin {
+    param($Key, [string]$LnkPath, [byte[]]$IcoBytes, [bool]$KeepSettings, [string]$StageDirectory)
+    $state = Open-TaskbarPinList $Key
+    $list  = $state.List
+    $pin   = Get-PinAppId $LnkPath
+    if ($pin.AppId -eq '') { throw 'The shortcut is damaged, or it points to nothing.' }
+
+    # The pin to update : the one with the shortcut's name when it is this item's, else the one with
+    # its AppID, which may have no shortcut in the TaskBar folder (an application Windows pinned itself)
+    $path  = [IO.Path]::Combine($script:TaskbarPinDir, [IO.Path]::GetFileNameWithoutExtension($LnkPath) + '.lnk')
+    $index = $list.IndexOfPath($path)
+    $sameAppId = $list.IndexOfAppId($pin.AppId)
+    if ($list.IsActive($index) -and [IO.File]::Exists($path) -and (Test-SamePinnedItem $LnkPath $path)) {
+        if ($list.IsActive($sameAppId) -and $sameAppId -ne $index) {
+            # Another pin has this AppID already : both stay, this one under the AppID it had
+            $pin = @{ AppId = [TaskbarPinHelper]::GetEntryAppId($list.GetEntry($index)); Source = 'Windows' }
+        }
+    }
+    else {
+        $index = $sameAppId
+        $path  = ''
+        if ($list.IsActive($index)) {
+            $pinnedPath = [TaskbarPinHelper]::GetEntryPath($list.GetEntry($index))
+            if ($pinnedPath.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($pinnedPath) -and
+                [string]::Equals([IO.Path]::GetDirectoryName($pinnedPath), $script:TaskbarPinDir, [StringComparison]::OrdinalIgnoreCase)) { $path = $pinnedPath }
+        }
+        if ($path -eq '') {
+            $isNew = -not $list.IsActive($index)
+            $path  = Get-NewPinPath $LnkPath $list $isNew
+            if ($isNew -and $list.IndexOfPath($path) -ge 0) { $index = $list.IndexOfPath($path) }
+        }
+    }
+    $isUpdate  = [IO.File]::Exists($path)
+    $wasActive = $list.IsActive($list.IndexOfPath($path))
+
+    $staged = [IO.Path]::Combine($StageDirectory, 'pinned.lnk')
+    [IO.File]::Copy($LnkPath, $staged, $true)
+    [IO.File]::SetAttributes($staged, [IO.FileAttributes]::Normal)
+    if ($KeepSettings -and $wasActive) { try { [ShortcutHelper]::CopySettings($path, $staged) } catch {} }
+    # Windows gives no AppID of its own to a shortcut to a .cpl, a script, a document or a folder, and
+    # lends the AppID a shortcut carries to every shortcut to the same item, the pinned one included.
+    # The pinned copy carries the AppID its pin is listed under : the taskbar, which computes it again
+    # when the shortcut changes, would otherwise find none and drop the pin. A program or a console,
+    # whose AppID Windows computes, keeps Windows' form.
+    if ($pin.Source -eq 'Opened' -or ($pin.Source -ne 'Own' -and (Test-AppResolver $StageDirectory))) {
+        $keepsWindowsForm = $pin.Source -eq 'Windows' -and [ShortcutHelper]::GetTargetPath($staged) -match '\.(exe|com|msc)$'
+        if ($keepsWindowsForm -and $wasActive) { try { $keepsWindowsForm = [ShortcutHelper]::GetAppUserModelId($path) -ne $pin.AppId } catch {} }
+        if (-not $keepsWindowsForm) { [ShortcutHelper]::SetAppUserModelId($staged, $pin.AppId) }
+    }
+    # A shortcut keeps 259 characters of icon location : its own path plus ":icon-XXXXXXXX.ico"
+    if ($null -ne $IcoBytes -and $path.Length + 18 -gt $script:MaxTargetPath) { throw "The name of the pinned shortcut is too long for its embedded icon : $([IO.Path]::GetFileName($path))" }
+
+    $write = Write-ShortcutFile $staged $IcoBytes $path
+    try {
+        # The taskbar compares write times in steps of 2 seconds
+        if ($isUpdate -and $write.Changed -and ([IO.File]::GetLastWriteTimeUtc($path) - $write.WriteTime).TotalSeconds -lt 2) { [IO.File]::SetLastWriteTimeUtc($path, $write.WriteTime.AddSeconds(2)) }
+        $appId = [TaskbarPinHelper]::GetShortcutAppId($path)
+        if ($appId -eq '') { $appId = $pin.AppId }
+        # The entry already pointing to this file is kept, repaired when needed; the one of another
+        # item, or that Windows retired, is replaced at the same position
+        if ($list.IsActive($index) -and [string]::Equals([TaskbarPinHelper]::GetEntryPath($list.GetEntry($index)), $path, [StringComparison]::OrdinalIgnoreCase)) {
+            $entry = [TaskbarPinHelper]::FixEntry($list.GetEntry($index), $appId)
+            if ($null -ne $entry) { $list.SetEntry($index, $entry, $true) }
+        }
+        else {
+            $entry = [TaskbarPinHelper]::CreateEntry($path, $appId)
+            if ($index -ge 0) { $list.SetEntry($index, $entry, $false) } else { $index = $list.Add($entry) }
+        }
+        if ($list.NeedsRecord($index, $false)) { $list.SetRecord($index, [TaskbarPinHelper]::CreateRecord($list.GetEntry($index))) }
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($list.NeedsRecord($i, $true)) { try { $list.SetRecord($i, [TaskbarPinHelper]::CreateRecord($list.GetEntry($i))) } catch {} }
+        }
+        $listChanged = Save-TaskbarPinList $Key $state
+    }
+    catch { Undo-ShortcutWrite $write; throw }
+    return @{ Path = $path; Write = $write; ListChanged = $listChanged; NeedsReload = $wasActive -and ($write.Changed -or $listChanged) }
+}
+
+# -- Pin a shortcut to the taskbar, or update its pin --
+# IcoBytes : the icon to embed in the pinned shortcut, or $null. KeepSettings : the pinned shortcut keeps
+# what the fields do not show ("Run as administrator"...), the given one having been made from them.
+function Invoke-TaskbarPin {
+    param([string]$LnkPath, [byte[]]$IcoBytes, [bool]$KeepSettings)
+    $script:TaskbarPinBusy = $true
+    $stageDirectory = $null
+    try {
+        if (-not [TaskbarPinHelper]::AcquirePinMutex(5000)) { throw 'The taskbar is busy with its pins : try again.' }
+        $key = $null
+        try {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:TaskbandSubKey, $true)
+            if ($null -eq $key) { throw 'The pin list of the taskbar cannot be opened.' }
+            [void][IO.Directory]::CreateDirectory($script:TaskbarPinDir)
+            $stageDirectory = New-StagingDirectory
+            $pin = $null
+            for ($attempt = 1; $null -eq $pin; $attempt++) {
+                $script:PinListChanged = $false
+                try { $pin = Set-TaskbarPin $key $LnkPath $IcoBytes $KeepSettings $stageDirectory }
+                catch {
+                    if (-not $script:PinListChanged -or $attempt -ge 5) { throw }
+                    [System.Threading.Thread]::Sleep(200)
+                }
+            }
+        }
+        finally {
+            if ($null -ne $key) { $key.Close() }
+            [TaskbarPinHelper]::ReleasePinMutex()
+        }
+        if ($pin.ListChanged) { [TaskbarPinHelper]::SendPinNotify() }
+        if ($pin.NeedsReload) { [TaskbarPinHelper]::NotifyShortcutChanged($pin.Path) }
+        Remove-OldIconStream $pin.Write
+        $script:LastPinnedFile = $pin.Path
+        $script:LastPinnedKey  = (Get-CleanInput $textTarget.Text) + '|' + (Get-CleanInput $textLnkPath.Text)
+        Write-Log "Pinned to the taskbar : $($pin.Path)"
+    }
+    finally {
+        Remove-StagingDirectory $stageDirectory
+        $script:TaskbarPinBusy = $false
+    }
+}
+
+#region -- FIELDS AND PREVIEW -
+
+# -- The icon Windows gives a shortcut to the target that has no icon of its own, or $null --
 function Get-TargetDefaultPreview {
     param([string]$TargetPath)
-    if ((Test-StringEmpty $TargetPath) -or $script:IsUrlTarget) { return $null }
-    if ($script:ShellTargetRegex.IsMatch($TargetPath.TrimStart())) {
-        # Cached icon first (set during a shell item drop), then live resolution
-        if ($null -ne $script:ShellTargetIconCache) { return New-Object System.Drawing.Bitmap($script:ShellTargetIconCache) }
-        return [ShellDropHelper]::ExtractIconFromShellPath($TargetPath)
-    }
+    if (Test-StringEmpty $TargetPath) { return $null }
+    if ($script:IsShellTarget) { return [ShellDropHelper]::ExtractIconFromShellPath($TargetPath) }
     # A shortcut's target may hold environment variables ("%windir%\notepad.exe")
-    $path = [Environment]::ExpandEnvironmentVariables($TargetPath)
-    try { $ext = [IO.Path]::GetExtension($path).ToLower() } catch { return $null }
-    # An executable's first icon; a .cpl, like any other file or folder, the shell's icon
-    # (the one Windows actually assigns to the shortcut)
-    if ($ext -ne '.cpl' -and $script:ExeExtensions -contains $ext -and [IO.File]::Exists($path)) {
-        return [IcoBuilder]::ExtractBitmapAtSize($path, 0, [IcoBuilder]::GetMaxNativeSize($path, 0))
+    $file  = [Environment]::ExpandEnvironmentVariables($TargetPath)
+    $index = 0
+    try {
+        # An address : its browser's icon
+        if ($script:IsUrlTarget) { $file = [ShortcutHelper]::GetUrlIcon($TargetPath, [ref]$index) }
+        if (Test-StringEmpty $file) { return $null }
+        $ext = [IO.Path]::GetExtension($file).ToLower()
+    } catch { return $null }
+    # An executable's icon; a .cpl, like any other file or folder, the shell's icon (the one
+    # Windows actually assigns to the shortcut)
+    if ($ext -ne '.cpl' -and $script:ExeExtensions -contains $ext -and [IO.File]::Exists($file)) {
+        return [IcoBuilder]::ExtractBitmapAtSize($file, $index, [IcoBuilder]::GetMaxNativeSize($file, $index))
     }
-    if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) {
-        return [IconResolver]::ExtractShellIcon($path)
-    }
+    if ([IO.File]::Exists($file) -or [IO.Directory]::Exists($file)) { return [IconResolver]::ExtractShellIcon($file) }
     return $null
 }
 
-# ── Update the icon preview display ──
+# -- Update the icon preview display --
 function Update-IconPreview {
     if ($script:SuppressPreviewUpdate) { return }
     Set-ControlRedraw $btnIconPreview $false
     try {
-    $newBmp = $null
-    if ($radioIcon_TargetDefault.Checked) {
-        $targetPath = Get-CleanInput $textTarget.Text
-        $newBmp = Get-TargetDefaultPreview $targetPath
-        if ($null -ne $newBmp) {
-            $labelPreviewIconInfo.Text = "$($newBmp.Width) x $($newBmp.Height) px (default)"
-            Write-Log "Icon preview updated from target default : $targetPath ($($newBmp.Width)x$($newBmp.Height))" -Level Debug
+        $newBmp   = $null
+        $missing  = ''        # what the label says without an image
+        $detail   = ''
+        $iconFile = Get-CleanInput $iconPathTextbox.Text
+        if ($radioIcon_Base64.Checked) {
+            $missing = 'No icon'
+            if (-not (Test-StringEmpty $TextboxIcon_Base64.Text)) {
+                $missing = 'Invalid Base64'
+                $bytes = Get-Base64Bytes
+                if ($null -ne $bytes) { $newBmp = Get-ImageBitmap $bytes }
+            }
+        }
+        elseif ($radioIcon_AnyFile.Checked -and -not (Test-StringEmpty $iconFile)) {
+            $missing = 'Invalid file'
+            $newBmp  = Get-PreviewFromFile $iconFile
         }
         else {
-            $labelPreviewIconInfo.Text = if (Test-StringEmpty $targetPath) { "No target defined" } else { "Default icon" }
-        }
-    }
-    elseif ($radioIcon_Base64.Checked) {
-        $newBmp = Test-Base64Image $TextboxIcon_Base64.Text
-        if ($newBmp) {
-            $labelPreviewIconInfo.Text = "$($newBmp.Width) x $($newBmp.Height) px"
-            Write-Log "Icon preview updated from Base64 : $($newBmp.Width)x$($newBmp.Height)" -Level Debug
-        }
-        else {
-            $labelPreviewIconInfo.Text = if (Test-StringEmpty $TextboxIcon_Base64.Text) { "No icon" } else { "Invalid Base64" }
-        }
-    }
-    else {
-        $filePath = Get-CleanInput $iconPathTextbox.Text
-        if (Test-StringEmpty $filePath) {
-            # Empty icon path : show target default preview as a hint
-            $newBmp = Get-TargetDefaultPreview (Get-CleanInput $textTarget.Text)
-            if ($null -ne $newBmp) {
-                $labelPreviewIconInfo.Text = "$($newBmp.Width) x $($newBmp.Height) px (default)"
-            }
-            else {
-                $labelPreviewIconInfo.Text = "No icon"
-            }
-        }
-        else {
-            $newBmp = Get-PreviewFromFile $filePath
-            if ($newBmp) {
-                $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
-                $showIndex = ($script:ExeExtensions -contains $ext) -and ($script:CurrentExeIconCount -gt 1 -or $script:CurrentIconIndex -ne 0)
-                $labelPreviewIconInfo.Text = if ($showIndex) { "$($newBmp.Width) x $($newBmp.Height) px (index $($script:CurrentIconIndex))" }
-                                         else            { "$($newBmp.Width) x $($newBmp.Height) px" }
-                # A .url references its icon file : an image cannot be one (Create stays disabled)
-                if ($script:IsUrlTarget -and $script:StandardIconExt -notcontains $ext) {
-                    $labelPreviewIconInfo.Text = 'A .url needs an .ico, .exe or .dll icon'
-                }
-                Write-Log "Icon preview updated from file : $filePath index $($script:CurrentIconIndex) ($($newBmp.Width)x$($newBmp.Height))" -Level Debug
-            }
-            else {
-                $labelPreviewIconInfo.Text = "Invalid file"
-            }
+            # Without an icon file, the one the target gives is shown as a hint
+            $targetPath = Get-CleanInput $textTarget.Text
+            $missing = if ($radioIcon_AnyFile.Checked) { 'No icon' } elseif (Test-StringEmpty $targetPath) { 'No target defined' } else { 'Default icon' }
+            $detail  = ' (default)'
+            $newBmp  = Get-TargetDefaultPreview $targetPath
         }
         Update-IconIndexMenu
+        if ($radioIcon_AnyFile.Checked -and $iconFile -ne '' -and ($script:CurrentExeIconCount -gt 1 -or $script:CurrentIconIndex -ne 0)) { $detail = " (index $($script:CurrentIconIndex))" }
+        $labelPreviewIconInfo.Text = if ($null -ne $newBmp) { "$($newBmp.Width) x $($newBmp.Height) px$detail" } else { $missing }
+        # A .url references its icon file : an image cannot be one (Create stays disabled)
+        if ($script:IsUrlTarget -and $null -ne $newBmp -and $iconFile -ne '' -and $script:StandardIconExt -notcontains [IO.Path]::GetExtension($iconFile).ToLower()) {
+            $labelPreviewIconInfo.Text = 'A .url needs an .ico, .exe or .dll icon'
+        }
+        Write-Log "Icon preview updated : $($labelPreviewIconInfo.Text)" -Level Debug
+        $oldBmp = $script:CurrentPreviewBitmap
+        $script:CurrentPreviewBitmap = $newBmp
+        if ($null -ne $oldBmp) { $oldBmp.Dispose() }
+        if ($script:CurrentExeIconCount -gt 1 -and $null -ne $newBmp) {
+            $btnIconPreview.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $btnIconPreview.FlatAppearance.MouseOverBackColor = Get-ModeColor 40,40,40 220,220,230
+            $btnIconPreview.FlatAppearance.MouseDownBackColor = Get-ModeColor 50,50,50 210,210,220
+        }
+        else {
+            $btnIconPreview.Cursor = [System.Windows.Forms.Cursors]::Default
+            $btnIconPreview.FlatAppearance.MouseOverBackColor = $btnIconPreview.BackColor
+            $btnIconPreview.FlatAppearance.MouseDownBackColor = $btnIconPreview.BackColor
+        }
     }
-    $oldBmp = $script:CurrentPreviewBitmap
-    $script:CurrentPreviewBitmap = $newBmp
-    $btnIconPreview.Invalidate()
-    $btnIconPreview.Update()
-    if ($oldBmp -and $oldBmp -ne $newBmp) {
-        try { $oldBmp.Dispose() } catch { }
-    }
-    $clickable = $radioIcon_AnyFile.Checked -and ($script:CurrentExeIconCount -gt 1) -and ($null -ne $newBmp)
-    if ($clickable) {
-        $btnIconPreview.Cursor = [System.Windows.Forms.Cursors]::Hand
-        $btnIconPreview.FlatAppearance.MouseOverBackColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(40,40,40) } else { [System.Drawing.Color]::FromArgb(220,220,230) }
-        $btnIconPreview.FlatAppearance.MouseDownBackColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(50,50,50) } else { [System.Drawing.Color]::FromArgb(210,210,220) }
-    }
-    else {
-        $btnIconPreview.Cursor = [System.Windows.Forms.Cursors]::Default
-        $btnIconPreview.FlatAppearance.MouseOverBackColor = $btnIconPreview.BackColor
-        $btnIconPreview.FlatAppearance.MouseDownBackColor = $btnIconPreview.BackColor
-    }
-    }
-    finally {
-        Set-ControlRedraw $btnIconPreview $true
-    }
+    finally { Set-ControlRedraw $btnIconPreview $true }
     # Debounced : the button state reads the pin list, not to be done at every keystroke
     Request-CreateButtonUpdate
 }
 
-# ── Dispose the icon index menu items and their images ──
+# -- Dispose the icon index menu items and their images --
 function Clear-IconIndexMenuItems {
-    $script:IconIndexMenu.SuspendLayout()
     foreach ($item in $script:IconIndexMenu.Items) {
         if ($item.Image) { $item.Image.Dispose(); $item.Image = $null }
     }
     $script:IconIndexMenu.Items.Clear()
-    $script:IconIndexMenu.ResumeLayout()
     $script:BuiltIconMenuPath = $null
 }
 
-# ── Refresh the icon index count for the current icon file (no item build) ──
+# -- Count the icons of the current icon file, which the menu offers (its items are built when it is shown) --
 function Update-IconIndexMenu {
     Clear-IconIndexMenuItems
     $script:CurrentExeIconCount = 0
-    if ($radioIcon_TargetDefault.Checked -or $radioIcon_Base64.Checked) { $btnIconPreview.Invalidate(); return }
-    # Negative resource IDs are a specific icon reference, not a browsable index
-    if ($script:CurrentIconIndex -lt 0) { $btnIconPreview.Invalidate(); return }
+    # A negative index is the resource ID of one icon, not a place in the file
+    if (-not $radioIcon_AnyFile.Checked -or $script:CurrentIconIndex -lt 0) { return }
     $filePath = Get-CleanInput $iconPathTextbox.Text
-    if (Test-StringEmpty $filePath) { $btnIconPreview.Invalidate(); return }
-    if (-not [IO.File]::Exists($filePath)) { $btnIconPreview.Invalidate(); return }
-    $ext = [IO.Path]::GetExtension($filePath).ToLower()
-    if ($script:ExeExtensions -notcontains $ext) { $btnIconPreview.Invalidate(); return }
-    $iconCount = [IcoBuilder]::GetIconCount($filePath)
-    $script:CurrentExeIconCount = $iconCount
-    Write-Log "Icon index menu : $iconCount icons in $filePath" -Level Debug
-    $btnIconPreview.Invalidate()
+    if (-not [IO.File]::Exists($filePath) -or $script:ExeExtensions -notcontains [IO.Path]::GetExtension($filePath).ToLower()) { return }
+    $script:CurrentExeIconCount = [IcoBuilder]::GetIconCount($filePath)
 }
 
-# ── Build the icon index dropdown items lazily (only when the menu is shown) ──
+# -- Build the icon index dropdown items lazily (only when the menu is shown) --
 function Build-IconIndexMenuItems {
     $filePath = Get-CleanInput $iconPathTextbox.Text
     if (Test-StringEmpty $filePath) { return }
@@ -4061,219 +3481,156 @@ function Build-IconIndexMenuItems {
     $script:BuiltIconMenuPath = $filePath
 }
 
-# ── Update arguments length indicator with color coding and Explorer warning ──
+# -- What the target is, beside its box : an item of the shell, an address, or a path and its length --
+function Update-TargetLength {
+    $length = (Get-CleanInput $textTarget.Text).Length
+    if ($script:IsShellTarget) {
+        $labelTargetLen.Text      = "Shell CLSID"
+        $labelTargetLen.ForeColor = Get-ModeColor 100,180,255 0,100,180
+    }
+    elseif ($script:IsUrlTarget) {
+        $labelTargetLen.Text      = "URL"
+        $labelTargetLen.ForeColor = Get-ModeColor 100,200,100 0,130,60
+    }
+    else {
+        $labelTargetLen.Text      = "$length / $($script:MaxTargetPath)"
+        $labelTargetLen.ForeColor = if ($length -gt $script:MaxTargetPath) { [System.Drawing.Color]::Red } else { Get-ModeColor 140,140,140 128,128,128 }
+    }
+}
+
+# -- Update arguments length indicator with color coding and Explorer warning --
 function Update-ArgsLength {
-    $len = $textArgs.Text.Length
-    $labelArgsLen.Text = "Max length : $len / $($script:MaxArgsCreateProcess)"
-    if ($len -gt $script:MaxArgsCreateProcess) {
-        $labelArgsLen.ForeColor = [System.Drawing.Color]::Red
-    }
-    elseif ($len -gt $script:MaxArgsCmdExe) {
-        $labelArgsLen.ForeColor = [System.Drawing.Color]::FromArgb(200, 150, 0)
-    }
-    else {
-        $labelArgsLen.ForeColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(140,140,140) } else { [System.Drawing.Color]::Gray }
-    }
-    # Explorer combined length warning (Target + space + Arguments longer than the Properties field)
-    $targetLen = (Get-CleanInput $textTarget.Text).Length
-    $combinedLen = $targetLen + 1 + $len
-    if ($targetLen -eq 0) { $combinedLen = $len }
-    if ($len -gt $script:MaxArgsCmdExe) {
-        $labelExplorerWarn.Text = "Args > $script:MaxArgsCmdExe chars. May fail if launched via CMD."
-        $labelExplorerWarn.ForeColor = [System.Drawing.Color]::FromArgb(220, 160, 0)
-    }
-    elseif ($combinedLen -gt $script:MaxTargetPath) {
-        $labelExplorerWarn.Text = "Full Target = $combinedLen/$($script:MaxTargetPath). Not editable from Properties"
-        $labelExplorerWarn.ForeColor = [System.Drawing.Color]::FromArgb(220, 160, 0)
-    }
-    else {
-        $labelExplorerWarn.Text = ""
-    }
+    $length = $textArgs.Text.Length
+    $warning = [System.Drawing.Color]::FromArgb(220, 160, 0)
+    $labelArgsLen.Text = "Max length : $length / $($script:MaxArgsCreateProcess)"
+    $labelArgsLen.ForeColor = if ($length -gt $script:MaxArgsCreateProcess) { [System.Drawing.Color]::Red }
+                              elseif ($length -gt $script:MaxArgsCmdExe)    { [System.Drawing.Color]::FromArgb(200, 150, 0) }
+                              else                                          { Get-ModeColor 140,140,140 128,128,128 }
+    # The Properties window of Explorer shows the target and the arguments in one field
+    $targetLength = (Get-CleanInput $textTarget.Text).Length
+    $fullLength   = if ($targetLength -gt 0) { $targetLength + 1 + $length } else { $length }
+    $labelExplorerWarn.ForeColor = $warning
+    $labelExplorerWarn.Text = if ($length -gt $script:MaxArgsCmdExe) { "Args > $script:MaxArgsCmdExe chars. May fail if launched via CMD." }
+                              elseif ($fullLength -gt $script:MaxTargetPath) { "Full Target = $fullLength/$($script:MaxTargetPath). Not editable from Properties" }
+                              else { "" }
     Request-CreateButtonUpdate
 }
 
-# ── Validate all fields and toggle the Create button ──
+# -- Validate all fields and toggle the Create button --
 function Update-CreateButtonState {
-    $iconValid = $false
-    if ($radioIcon_TargetDefault.Checked) {
-        $iconValid = $true
+    $target  = Get-CleanInput $textTarget.Text
+    $lnkPath = Get-CleanInput $textLnkPath.Text
+    $iconExt = ''
+    $iconOk  = $true
+    $hint    = $null
+    # The icon : an image, or a file that holds one; a .url can only point to an .ico, .exe or .dll
+    if ($radioIcon_Base64.Checked) { $iconOk = $null -ne $script:CurrentPreviewBitmap }
+    elseif ($radioIcon_AnyFile.Checked) {
+        $iconPath = Get-CleanInput $iconPathTextbox.Text
+        try { $iconExt = [IO.Path]::GetExtension($iconPath).ToLower() } catch {}
+        if ($script:IsUrlTarget) { $iconOk = $iconPath -eq '' -or $script:StandardIconExt -contains $iconExt }
+        else { $iconOk = ($script:ExeExtensions -contains $iconExt -or $script:ImageExtensions -contains $iconExt) -and [IO.File]::Exists($iconPath) }
     }
-    elseif ($radioIcon_Base64.Checked) {
-        $iconValid = ($null -ne $script:CurrentPreviewBitmap)
-    }
-    else {
-        $filePath = Get-CleanInput $iconPathTextbox.Text
-        if ([System.IO.File]::Exists($filePath)) {
-            $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
-            $iconValid = ($script:ExeExtensions -contains $ext) -or ($script:ImageExtensions -contains $ext)
-        }
-    }
-    # Shortcut location : a full path ("test.lnk" alone would have no folder to go to)
-    $lnkPath   = Get-CleanInput $textLnkPath.Text
-    $lnkFilled = $lnkPath -match '^([a-zA-Z]:\\|\\\\[^\\])'
     # A shortcut keeps at most 259 characters of icon location : its own path plus
     # ":icon-XXXXXXXX.ico" (18) for an embedded icon, the icon file's path otherwise
-    $iconLocationOk = $true
-    $lnkHint = $null
-    $iconGiven = if ($radioIcon_Base64.Checked) { -not (Test-StringEmpty $TextboxIcon_Base64.Text) } else { -not (Test-StringEmpty $iconPathTextbox.Text) }
-    if (-not $script:IsUrlTarget -and -not $radioIcon_TargetDefault.Checked -and $iconGiven) {
+    if (-not $script:IsUrlTarget -and -not $radioIcon_TargetDefault.Checked -and -not (Test-IconSourceEmpty)) {
         if ($radioIcon_Base64.Checked -or $radioEmbedIcon.Checked) {
-            $lnkLength = $lnkPath.Length + $(if ($lnkPath.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 4 })
-            if ($lnkLength + 18 -gt $script:MaxTargetPath) {
-                $iconLocationOk = $false
-                $lnkHint = "Shortcut path too long for an embedded icon : $lnkLength / $($script:MaxTargetPath - 18) characters"
-            }
+            $length = $lnkPath.Length + $(if ($lnkPath.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { 0 } else { 4 })
+            if ($length + 18 -gt $script:MaxTargetPath) { $hint = "Shortcut path too long for an embedded icon : $length / $($script:MaxTargetPath - 18) characters" }
         }
-        elseif ((Get-CleanInput $iconPathTextbox.Text).Length -gt $script:MaxTargetPath) {
-            $iconLocationOk = $false
-            $lnkHint = "Icon file path too long for a shortcut : $((Get-CleanInput $iconPathTextbox.Text).Length) / $($script:MaxTargetPath) characters"
-        }
+        elseif ($iconPath.Length -gt $script:MaxTargetPath) { $hint = "Icon file path too long for a shortcut : $($iconPath.Length) / $($script:MaxTargetPath) characters" }
     }
-    if (-not $lnkFilled -and $lnkPath.Length -gt 0) {
-        $lnkHint = 'A full path is needed, e.g. C:\Users\...\Desktop\Name.lnk'
-    }
-    if ($null -ne $lnkHint) {
-        $labelLnkInfo.Text = $lnkHint
+    $lengthsOk = $null -eq $hint -and $textArgs.Text.Length -le $script:MaxArgsCreateProcess -and
+        ($script:IsShellTarget -or $script:IsUrlTarget -or $target.Length -le $script:MaxTargetPath)
+    # Shortcut location : a full path ("test.lnk" alone would have no folder to go to)
+    $lnkOk = $lnkPath -match '^([a-zA-Z]:\\|\\\\[^\\])'
+    if (-not $lnkOk -and $lnkPath -ne '') { $hint = 'A full path is needed, e.g. C:\Users\...\Desktop\Name.lnk' }
+    if ($null -ne $hint) {
+        $labelLnkInfo.Text = $hint
         $labelLnkInfo.ForeColor = [System.Drawing.Color]::FromArgb(220, 160, 0)
     }
-    elseif ($null -ne $script:LnkHintShown -and $labelLnkInfo.Text -eq $script:LnkHintShown) {
-        $labelLnkInfo.Text = ''
-    }
-    $script:LnkHintShown = $lnkHint
-    $argsOk    = $textArgs.Text.Length -le $script:MaxArgsCreateProcess
-    # A .url references its icon file : only an .ico, .exe or .dll can be one
-    $urlIconOk = $true
-    if ($script:IsUrlTarget -and $radioIcon_AnyFile.Checked) {
-        $urlIconPath = Get-CleanInput $iconPathTextbox.Text
-        if ($urlIconPath.Length -gt 0) {
-            try { $urlIconOk = $script:StandardIconExt -contains [IO.Path]::GetExtension($urlIconPath).ToLower() } catch { $urlIconOk = $false }
-        }
-    }
-    # Target validation : must have content + must respect the target length limit
-    $targetLen    = (Get-CleanInput $textTarget.Text).Length
-    $targetOk     = ($targetLen -gt 0)
-    $targetLenOk  = $script:IsShellTarget -or $script:IsUrlTarget -or ($targetLen -le $script:MaxTargetPath) -or ($targetLen -eq 0)
-    # AUMID validation (a disabled AUMID is not written, see Get-ActiveAumid)
-    $aumidOk   = $true
-    $aumidText = Get-ActiveAumid
-    if ($aumidText.Length -gt 0) {
-        if ($aumidText[0] -eq '.' -or $aumidText[$aumidText.Length - 1] -eq '.' -or
-            $script:AumidCleanRegex.IsMatch($aumidText)) {
-            $aumidOk = $false
-        }
-    }
-    $iconRequired = -not $script:IsUrlTarget
-    $btnCreate.Enabled = ((-not $iconRequired -or $iconValid) -and $urlIconOk -and $iconLocationOk -and $lnkFilled -and $argsOk -and $targetOk -and $targetLenOk -and $aumidOk)
+    elseif ($null -ne $script:LnkHintShown -and $labelLnkInfo.Text -eq $script:LnkHintShown) { $labelLnkInfo.Text = '' }
+    $script:LnkHintShown = $hint
+    $btnCreate.Enabled = $target -ne '' -and $lnkOk -and $iconOk -and $lengthsOk -and (Test-AumidText (Get-ActiveAumid))
     if ($btnCreate.Enabled) {
         $btnCreate.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 212)
         $btnCreate.ForeColor = [System.Drawing.Color]::White
     }
     else {
-        $btnCreate.BackColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(45, 60, 80) } else { [System.Drawing.Color]::FromArgb(160, 190, 220) }
-        $btnCreate.ForeColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(120, 120, 120) } else { [System.Drawing.Color]::FromArgb(200, 200, 200) }
+        $btnCreate.BackColor = Get-ModeColor 45,60,80 160,190,220
+        $btnCreate.ForeColor = Get-ModeColor 120,120,120 200,200,200
     }
     Update-PinButtonState
 }
 
+# -- True for an AUMID that can be written : an imported one as it was, else its characters and no dot at either end --
+function Test-AumidText {
+    param([string]$Text)
+    return $Text -eq '' -or $Text -ceq $script:ImportedAumid -or
+        ($Text[0] -ne '.' -and $Text[$Text.Length - 1] -ne '.' -and -not $script:AumidCleanRegex.IsMatch($Text))
+}
+
 function Update-PinButtonState {
-    $hasTarget = -not (Test-StringEmpty $textTarget.Text)
+    $target    = Get-CleanInput $textTarget.Text
+    $lnkPath   = Get-CleanInput $textLnkPath.Text
+    $hasTarget = -not (Test-StringEmpty $target)
     $btnPin.Enabled = $hasTarget -and -not $script:PinButtonBusy -and -not $script:TaskbarPinBusy
-    $alreadyPinned = $false
+    $isPinned = $false
     if ($hasTarget) {
-        $taskBarDir = [IO.Path]::Combine($env:APPDATA, 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
-        try {
-            # The name the Pin button gives the pinned shortcut
-            $fileName = (Get-PinShortcutName (Get-CleanInput $textLnkPath.Text) (Get-CleanInput $textTarget.Text) (Get-ActiveDescription)) + '.lnk'
-            $alreadyPinned = Test-CurrentTaskbarPin ([IO.Path]::Combine($taskBarDir, $fileName))
-        } catch {
-            $alreadyPinned = $false
-        }
-        if (-not $alreadyPinned -and -not (Test-StringEmpty $script:LastPinnedTaskbarFile) -and
-            $script:LastPinnedConfigKey -eq ((Get-CleanInput $textTarget.Text) + '|' + (Get-CleanInput $textLnkPath.Text))) {
-            $alreadyPinned = Test-CurrentTaskbarPin ([IO.Path]::Combine($taskBarDir, $script:LastPinnedTaskbarFile))
-        }
+        # The file the Pin button writes, else the one it wrote last for these fields
+        $isPinned = Test-TaskbarPin ([IO.Path]::Combine($script:TaskbarPinDir, (Get-PinShortcutName $lnkPath $target (Get-ActiveDescription)) + '.lnk'))
+        if (-not $isPinned -and $script:LastPinnedKey -eq "$target|$lnkPath") { $isPinned = Test-TaskbarPin $script:LastPinnedFile }
     }
-    if ($alreadyPinned) {
-        $btnPin.Text = 'Update Pin'
-    } else {
-        $btnPin.Text = 'Pin to Taskbar'
-    }
+    $btnPin.Text = if ($isPinned) { 'Update Pin' } else { 'Pin to Taskbar' }
 }
 
-# Toggle special target mode (Shell CLSID or URL) - locks fields irrelevant for those shortcut types
-function Set-SpecialTargetMode {
-    param(
-        [ValidateSet('Shell','Url')][string]$ModeName,
-        [bool]$IsActive
-    )
-    $currentValue = if ($ModeName -eq 'Shell') { $script:IsShellTarget } else { $script:IsUrlTarget }
-    if ($currentValue -eq $IsActive) { return }
-    if ($ModeName -eq 'Shell') { $script:IsShellTarget = $IsActive }
-    else                       { $script:IsUrlTarget   = $IsActive }
-    $textArgs.Enabled         = -not $IsActive
-    $textWorkDir.Enabled      = -not $IsActive
-    $btnBrowseWorkDir.Enabled = -not $IsActive
-    if ($ModeName -eq 'Url') {
-        $textDescription.Enabled  = -not $IsActive
-        $textAumid.Enabled        = -not $IsActive
+# -- Follow the kind of target : an item of the shell, an address (.url) or a file --
+# The fields such a shortcut cannot hold are disabled.
+function Set-TargetMode {
+    param([bool]$IsShell, [bool]$IsUrl, [bool]$HasAumid)
+    $textArgs.Enabled         = -not ($IsShell -or $IsUrl)
+    $textWorkDir.Enabled      = $textArgs.Enabled
+    $btnBrowseWorkDir.Enabled = $textArgs.Enabled
+    $textDescription.Enabled  = -not $IsUrl
+    $textAumid.Enabled        = $HasAumid
+    Update-FieldLabels
+    $script:IsShellTarget = $IsShell
+    if ($IsUrl -eq $script:IsUrlTarget) { return }
+    $script:IsUrlTarget = $IsUrl
+    Write-Log "Target is an address : $IsUrl" -Level Debug
+    # A .url references an icon file : no embedded icon, no Base64, no icon of the target
+    $radioIcon_TargetDefault.Enabled = -not $IsUrl
+    $radioIcon_Base64.Enabled        = -not $IsUrl
+    $radioEmbedIcon.Enabled          = -not $IsUrl
+    if ($IsUrl) {
+        $radioIcon_AnyFile.Checked = $true
+        $radioStandardIcon.Checked = $true
     }
-    $dimColor = if ($IsActive) {
-        if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(80,80,80) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
+    $extensions = if ($IsUrl) { @('.lnk', '.url') } else { @('.url', '.lnk') }
+    $lnkText = $textLnkPath.Text
+    if ($lnkText.EndsWith($extensions[0], [StringComparison]::OrdinalIgnoreCase)) {
+        $wasSuppressed = $script:SuppressAutoFill
+        $script:SuppressAutoFill = $true
+        try { $textLnkPath.Text = $lnkText.Substring(0, $lnkText.Length - 4) + $extensions[1] }
+        finally { $script:SuppressAutoFill = $wasSuppressed }
     }
-    else {
-        if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(160,160,160) } else { [System.Drawing.Color]::FromArgb(100,100,100) }
-    }
-    $labelArgs.ForeColor    = $dimColor
-    $labelWorkDir.ForeColor = $dimColor
-    if ($ModeName -eq 'Url') {
-        $labelDescription.ForeColor = $dimColor
-        $labelAumid.ForeColor       = $dimColor
-        $labelAumidHelp.ForeColor   = $dimColor
-    }
-    # URL-specific : force Standard icon path (no ADS embed, no Base64, no Target Default)
-    if ($ModeName -eq 'Url') {
-        $radioIcon_TargetDefault.Enabled = -not $IsActive
-        $radioIcon_Base64.Enabled        = -not $IsActive
-        $radioEmbedIcon.Enabled          = -not $IsActive
-        if ($IsActive) {
-            $radioIcon_AnyFile.Checked   = $true
-            $radioStandardIcon.Checked   = $true
-        }
-        # Auto-switch .lnk <-> .url extension in shortcut location
-        $lnkText = $textLnkPath.Text
-        if (-not (Test-StringEmpty $lnkText)) {
-            if ($IsActive -and $lnkText.EndsWith('.lnk', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $script:SuppressAutoFill = $true
-                $textLnkPath.Text = $lnkText.Substring(0, $lnkText.Length - 4) + '.url'
-                $script:SuppressAutoFill = $false
-            }
-            elseif (-not $IsActive -and $lnkText.EndsWith('.url', [System.StringComparison]::OrdinalIgnoreCase)) {
-                $script:SuppressAutoFill = $true
-                $textLnkPath.Text = $lnkText.Substring(0, $lnkText.Length - 4) + '.lnk'
-                $script:SuppressAutoFill = $false
-            }
-        }
-        $labelLnkPath.Text = if ($IsActive) { "Shortcut location (.url) :" } else { "Shortcut location (.lnk) :" }
-        # The preview says whether the icon file suits a .url
-        Update-IconPreview
-    }
-    Write-Log "$ModeName target mode : $(if ($IsActive) {'ON'} else {'OFF'})" -Level Debug
+    $labelLnkPath.Text = "Shortcut location ($($extensions[1])) :"
+    # The preview says whether the icon file suits a .url
+    Update-IconPreview
 }
 
-# Create a .url internet shortcut file
-function New-UrlShortcut {
-    param(
-        [string]$FilePath,
-        [string]$Url,
-        [string]$IconFile = '',
-        [int]$IconIndex = 0
-    )
-    $iconLocation = if (Test-StringEmpty $IconFile) { '' } else { $IconFile }
-    [ShortcutHelper]::CreateUrlShortcut($FilePath, $Url, $iconLocation, $IconIndex)
-    Write-Log "URL shortcut created : $FilePath -> $Url" -Level Debug
+# -- Dim the labels of the disabled fields --
+function Update-FieldLabels {
+    $normal = Get-ModeColor 160,160,160 100,100,100
+    $dimmed = Get-ModeColor 80,80,80 180,180,180
+    $labelArgs.ForeColor        = if ($textArgs.Enabled)        { $normal } else { $dimmed }
+    $labelWorkDir.ForeColor     = if ($textWorkDir.Enabled)     { $normal } else { $dimmed }
+    $labelDescription.ForeColor = if ($textDescription.Enabled) { $normal } else { $dimmed }
+    $labelAumid.ForeColor       = if ($textAumid.Enabled)       { $normal } else { $dimmed }
+    $labelAumidHelp.ForeColor   = $labelAumid.ForeColor
 }
 
-# ── URL and icon of a .url file ──
+# -- URL and icon of a .url file --
 # The URL is read by Windows' own object. The icon, and the URL when that object cannot
 # load the file, come from the file's text : Windows writes each value in the ANSI section
 # and, in UTF-7, in [InternetShortcut.W] ; that Unicode copy is used while its ANSI form is
@@ -4311,7 +3668,7 @@ function Read-UrlShortcut {
     return @{ Url = [string]$url; IconFile = (& $readValue 'IconFile'); IconIndex = $iconIndex }
 }
 
-# ── Determine which drop zone a screen point falls into ──
+# -- Determine which drop zone a screen point falls into --
 function Get-DropZone {
     param([System.Drawing.Point]$ScreenPoint)
     # Use cached zones during drag, fallback to live computation
@@ -4348,7 +3705,7 @@ function Get-DropZone {
     return $bestZone
 }
 
-# ── Set the active drop zone and invalidate for repaint ──
+# -- Set the active drop zone and invalidate for repaint --
 function Set-ActiveDropZone {
     param([string]$Zone)
     if ($script:ActiveDropZone -eq $Zone) { return }
@@ -4359,181 +3716,20 @@ function Set-ActiveDropZone {
     $groupShortcut.Update()
 }
 
-# ── Import all fields from an existing shortcut ──
+# -- Import all fields from an existing shortcut --
 function Import-ExistingShortcut {
     param([string]$LnkPath)
     if ($script:SuppressAutoFill) { return }
-    $script:SuppressAutoFill = $true
+    $extension = [IO.Path]::GetExtension($LnkPath).ToLower()
+    $script:SuppressAutoFill      = $true
+    $script:SuppressPreviewUpdate = $true
+    Set-BusyCursor $true
     try {
-        $form.UseWaitCursor = $true
-        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-        [System.Windows.Forms.Application]::DoEvents()
-        $script:SuppressPreviewUpdate = $true
-        # Force reset of special modes
-        $script:IsShellTarget = $true
-        Set-SpecialTargetMode 'Shell' $false
-        $script:IsUrlTarget = $true
-        Set-SpecialTargetMode 'Url' $false
-        $importExt = [IO.Path]::GetExtension($LnkPath).ToLower()
         Write-Log "Importing existing shortcut : $LnkPath"
-        if ($importExt -eq '.url') {
-            # ── .url internet shortcut (INI format) ──
-            $urlShortcut   = Read-UrlShortcut $LnkPath
-            $urlValue      = $urlShortcut.Url
-            $iconFilePath  = $urlShortcut.IconFile
-            $iconFileIndex = $urlShortcut.IconIndex
-            Write-Log "  URL : $urlValue | IconFile : $iconFilePath | IconIndex : $iconFileIndex" -Level Debug
-            # Fill target (triggers URL mode detection via TextChanged)
-            $script:SuppressTargetSplit = $true
-            $textTarget.Text = $urlValue
-            $script:SuppressTargetSplit = $false
-            # Clear fields irrelevant for .url
-            $textArgs.Text        = ""
-            $textWorkDir.Text     = ""
-            $textDescription.Text = ""
-            $textAumid.Text       = ""
-            # Fill icon
-            if (-not (Test-StringEmpty $iconFilePath)) {
-                $expandedIcon = [System.Environment]::ExpandEnvironmentVariables($iconFilePath)
-                if ([IO.File]::Exists($expandedIcon)) {
-                    $iconExt = [IO.Path]::GetExtension($expandedIcon).ToLower()
-                    if ($script:ExeExtensions -contains $iconExt -or $script:ImageExtensions -contains $iconExt) {
-                        $script:CurrentIconIndex = $iconFileIndex
-                        $radioIcon_AnyFile.Checked = $true
-                        $iconPathTextbox.Text = $expandedIcon
-                        Write-Log "  Icon from .url : $expandedIcon index $iconFileIndex"
-                    }
-                    else {
-                        $iconPathTextbox.Text = ""
-                        Write-Log "  Icon file unsupported extension : $expandedIcon" -Level Debug
-                    }
-                }
-                else {
-                    $iconPathTextbox.Text = ""
-                    Write-Log "  Icon file not found : $expandedIcon" -Level Warning
-                }
-            }
-            else {
-                $iconPathTextbox.Text = ""
-                Write-Log "  No icon specified in .url"
-            }
-        }
-        else {
-            # ── .lnk shortcut ──
-            $existTarget   = [ShortcutHelper]::GetTargetPath($LnkPath)
-            $existArgs     = [ShortcutHelper]::GetArguments($LnkPath)
-            $existWorkDir  = [ShortcutHelper]::GetWorkingDirectory($LnkPath)
-            $existIconPath = [ShortcutHelper]::GetIconPath($LnkPath)
-            Write-Log "  Target : $existTarget | Args length : $($existArgs.Length) | WorkDir : $existWorkDir | IconPath : $existIconPath" -Level Debug
-            # Fill right panel fields (a shortcut keeps its arguments apart : no split of its target)
-            $script:SuppressTargetSplit = $true
-            try { $textTarget.Text = $existTarget }
-            finally { $script:SuppressTargetSplit = $false }
-            $textArgs.Text    = $existArgs
-            $textWorkDir.Text = $existWorkDir
-            # Resolve PIDL-based shell shortcuts (Control Panel, Recycle Bin, etc.)
-            if (Test-StringEmpty $existTarget) {
-                try {
-                    $shellPath = [ShortcutHelper]::GetParsedDisplayName($LnkPath)
-                    if (-not (Test-StringEmpty $shellPath)) {
-                        $script:SuppressTargetSplit = $true
-                        $textTarget.Text = $shellPath
-                        $script:SuppressTargetSplit = $false
-                        Write-Log "  PIDL resolved to shell path : $shellPath"
-                    }
-                    else {
-                        Write-Log "  PIDL resolution returned empty" -Level Warning
-                    }
-                }
-                catch {
-                    $script:SuppressTargetSplit = $false
-                    Write-Log "  PIDL resolution failed : $($_.Exception.Message)" -Level Warning
-                }
-            }
-            # Description
-            try {
-                $existDesc = [ShortcutHelper]::GetDescription($LnkPath)
-                $textDescription.Text = $existDesc
-                Write-Log "  Description : $existDesc" -Level Debug
-            }
-            catch {
-                $textDescription.Text = ""
-                Write-Log "  Could not read Description : $($_.Exception.Message)" -Level Debug
-            }
-            # AUMID
-            try {
-                $existAumid = [ShortcutHelper]::GetAppUserModelId($LnkPath)
-                if (-not (Test-StringEmpty $existAumid)) {
-                    $textAumid.Text = $existAumid
-                    Write-Log "  AUMID : $existAumid" -Level Debug
-                }
-                else {
-                    $textAumid.Text = ""
-                    Write-Log "  AUMID : (empty or null)" -Level Debug
-                }
-            }
-            catch {
-                Write-Log "  Could not read AUMID : $($_.Exception.Message)" -Level Warning
-            }
-            # Fill left panel (icon)
-            $adsIcon = Split-AdsIconLocation $existIconPath
-            if ($null -ne $adsIcon) {
-                $adsHostPath = $adsIcon.HostPath
-                $adsBytes = $null
-                foreach ($adsSource in @($adsHostPath, $LnkPath)) {
-                    if ((-not (Test-StringEmpty $adsSource)) -and [IO.File]::Exists($adsSource)) {
-                        $adsBytes = [AdsHelper]::ReadStream($adsSource, $adsIcon.StreamName)
-                        if ($null -ne $adsBytes -and $adsBytes.Length -gt 0) {
-                            Write-Log "  ADS icon read from : $adsSource ($($adsBytes.Length) bytes)" -Level Debug
-                            break
-                        }
-                    }
-                }
-                if ($null -ne $adsBytes -and $adsBytes.Length -gt 0) {
-                    $radioIcon_Base64.Checked = $true
-                    $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($adsBytes)
-                    Write-Log "  ADS icon imported ($($adsBytes.Length) bytes) -> Base64 mode"
-                }
-                else {
-                    $radioIcon_AnyFile.Checked = $true
-                    $iconPathTextbox.Text = ""
-                    Write-Log "  ADS icon path detected but stream empty on both '$adsHostPath' and '$LnkPath' -> File mode (empty)" -Level Warning
-                }
-            }
-            else {
-                if (-not (Test-StringEmpty $existIconPath)) {
-                    $cleanIconPath = [System.Environment]::ExpandEnvironmentVariables($existIconPath)
-                    if ($cleanIconPath.Contains(":") -and -not [System.IO.Path]::IsPathRooted($cleanIconPath.Substring(0,2))) {
-                        $cleanIconPath = ""
-                    }
-                    try { $importIconIndex = [ShortcutHelper]::GetIconIndex($LnkPath) }
-                    catch { $importIconIndex = 0 }
-                    # Detect self-reference
-                    $importTarget = Get-CleanInput $textTarget.Text
-                    # The target's own first icon is what "Target" gives; another of its icons is kept
-                    $isSelfReference = (-not (Test-StringEmpty $cleanIconPath)) -and
-                                      (-not (Test-StringEmpty $importTarget)) -and
-                                      $importIconIndex -eq 0 -and
-                                      [string]::Equals($cleanIconPath, $importTarget, [System.StringComparison]::OrdinalIgnoreCase)
-                    if ($isSelfReference -or (Test-StringEmpty $cleanIconPath)) {
-                        $radioIcon_TargetDefault.Checked = $true
-                        Write-Log "  Icon is self-reference or empty -> Target (Default) mode"
-                    }
-                    else {
-                        $script:CurrentIconIndex = $importIconIndex
-                        $radioIcon_AnyFile.Checked = $true
-                        $iconPathTextbox.Text = $cleanIconPath
-                        Write-Log "  Icon from file : $cleanIconPath index $($script:CurrentIconIndex)"
-                    }
-                }
-                else {
-                    $radioIcon_TargetDefault.Checked = $true
-                    Write-Log "  No explicit icon -> Target (Default) mode"
-                }
-            }
-        }
-        $labelLnkInfo.Text = "Existing $importExt detected : fields auto-filled"
-        $labelLnkInfo.ForeColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(100,180,255) } else { [System.Drawing.Color]::FromArgb(0,100,180) }
+        if ($extension -eq '.url') { Import-UrlShortcut $LnkPath } else { Import-LnkShortcut $LnkPath }
+        $script:SavedFields = Get-FieldsKey
+        $labelLnkInfo.Text = "Existing $extension detected : fields auto-filled"
+        $labelLnkInfo.ForeColor = Get-ModeColor 100,180,255 0,100,180
     }
     catch {
         Write-Log "Error importing shortcut : $($_.Exception.Message)" -Level Error
@@ -4542,270 +3738,173 @@ function Import-ExistingShortcut {
     }
     finally {
         $script:SuppressPreviewUpdate = $false
-        $script:SuppressAutoFill = $false
-        $form.UseWaitCursor = $false
-        $form.Cursor = [System.Windows.Forms.Cursors]::Default
-        try { Update-IconPreview } catch {
-            Write-Log "Update-IconPreview failed during import : $($_.Exception.Message)" -Level Warning
-        }
+        $script:SuppressAutoFill      = $false
+        Set-BusyCursor $false
+        Update-IconPreview
     }
     Update-CreateButtonState
 }
-
-# ── Apply a resolved icon path+index to the left panel (returns $true on success) ──
-function Set-ResolvedIconSource {
-    param([string]$Path, [int]$Index = 0, [string]$Source = '')
-    if ((Test-StringEmpty $Path) -or (-not [IO.File]::Exists($Path))) {
-        if (-not (Test-StringEmpty $Source)) { Write-Log "  [$Source] no result" -Level Debug }
-        return $false
+# The file a shortcut points to, else the path of its item of the shell, '' when it points to nothing
+function Get-ShortcutTarget {
+    param([string]$LnkPath)
+    $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+    if (Test-StringEmpty $target) { $target = [string][ShortcutHelper]::GetItemPath($LnkPath) }
+    return $target
+}
+function Import-LnkShortcut {
+    param([string]$LnkPath)
+    $target = Get-ShortcutTarget $LnkPath
+    if ($target -eq '') { Write-Log "  The shortcut points to nothing" -Level Warning }
+    Set-TargetText $target
+    $textArgs.Text        = [ShortcutHelper]::GetArguments($LnkPath)
+    $textWorkDir.Text     = [ShortcutHelper]::GetWorkingDirectory($LnkPath)
+    $textDescription.Text = [ShortcutHelper]::GetDescription($LnkPath)
+    # Kept as it is, even with characters the box does not take
+    $script:ImportedAumid = [string][ShortcutHelper]::GetAppUserModelId($LnkPath)
+    $textAumid.Text       = $script:ImportedAumid
+    # The icon : in a stream, the target's own (its first one, or none given), else in a file
+    $icoBytes  = Read-AdsIcon $LnkPath
+    $iconPath  = [Environment]::ExpandEnvironmentVariables([ShortcutHelper]::GetIconPath($LnkPath))
+    $iconIndex = [ShortcutHelper]::GetIconIndex($LnkPath)
+    Write-Log "  Target : $target | Args length : $($textArgs.Text.Length) | Icon : $iconPath index $iconIndex | AUMID : $($script:ImportedAumid)" -Level Debug
+    if ($null -ne $icoBytes) { Set-Base64IconSource $icoBytes }
+    elseif ($null -ne (Split-AdsIconLocation $iconPath)) {
+        $radioIcon_AnyFile.Checked = $true
+        $iconPathTextbox.Text = ''
+        Write-Log "  The stream of the icon is gone : $iconPath" -Level Warning
     }
-    $iconExt = [IO.Path]::GetExtension($Path).ToLower()
-    if ($script:ExeExtensions -contains $iconExt) {
-        $nativeSizes = [IcoBuilder]::GetNativeSizes($Path, [Math]::Max(0, $Index))
-        $peReadable  = -not ([IcoBuilder]::LastDiagnostic -like '*LoadLibraryEx failed*')
-        if (-not $peReadable) {
-            Write-Log "  [$Source] rejected (PE unreadable) : $Path | $([IcoBuilder]::LastDiagnostic)" -Level Debug
-            return $false
-        }
-        if ($Index -ge 0 -and $nativeSizes.Length -eq 0) {
-            Write-Log "  [$Source] rejected (no icons at index $Index) : $Path" -Level Debug
-            return $false
-        }
-        if ($Index -lt 0 -and -not [IcoBuilder]::CanExtractIcon($Path, $Index)) {
-            Write-Log "  [$Source] rejected (resource ID $Index not extractable) : $Path" -Level Debug
-            return $false
-        }
-        $script:SuppressAutoFill = $true
-        try {
-            $script:CurrentIconIndex = $Index
-            $radioIcon_AnyFile.Checked = $true
-            $iconPathTextbox.Text = $Path
-        }
-        finally { $script:SuppressAutoFill = $false }
-        Write-Log "  [$Source] accepted : $Path index $Index" -Level Debug
-        return $true
+    elseif ((Test-StringEmpty $iconPath) -or $iconPath.StartsWith('@') -or ($iconIndex -eq 0 -and $iconPath -eq $target)) { $radioIcon_TargetDefault.Checked = $true }
+    else {
+        $script:CurrentIconIndex = $iconIndex
+        $radioIcon_AnyFile.Checked = $true
+        $iconPathTextbox.Text = $iconPath
     }
-    if ($script:ImageExtensions -contains $iconExt) {
-        $script:SuppressAutoFill = $true
-        try {
-            $script:CurrentIconIndex = 0
-            $radioIcon_AnyFile.Checked = $true
-            $iconPathTextbox.Text = $Path
-        }
-        finally { $script:SuppressAutoFill = $false }
-        Write-Log "  [$Source] accepted : $Path (image)" -Level Debug
-        return $true
+}
+function Import-UrlShortcut {
+    param([string]$UrlPath)
+    $urlShortcut = Read-UrlShortcut $UrlPath
+    foreach ($box in @($textArgs, $textWorkDir, $textDescription, $textAumid)) { $box.Text = '' }
+    Set-TargetText $urlShortcut.Url
+    $iconPath = [Environment]::ExpandEnvironmentVariables($urlShortcut.IconFile)
+    Write-Log "  URL : $($urlShortcut.Url) | Icon : $iconPath index $($urlShortcut.IconIndex)" -Level Debug
+    $iconExt = ''
+    if ([IO.File]::Exists($iconPath)) { $iconExt = [IO.Path]::GetExtension($iconPath).ToLower() }
+    if ($script:ExeExtensions -contains $iconExt -or $script:ImageExtensions -contains $iconExt) {
+        $script:CurrentIconIndex = $urlShortcut.IconIndex
+        $radioIcon_AnyFile.Checked = $true
+        $iconPathTextbox.Text = $iconPath
     }
-    Write-Log "  [$Source] unsupported extension : $Path ($iconExt)" -Level Debug
-    return $false
+    else { $iconPathTextbox.Text = '' }
 }
 
-# ── Resolve the icon of any file and fill the left panel accordingly ──
+# -- Take an icon of a file as the icon source; $false when the file has none --
+function Set-ResolvedIconSource {
+    param([string]$Path, [int]$Index = 0, [string]$Source = 'File')
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $ext = [IO.Path]::GetExtension($Path).ToLower()
+    if ($script:ImageExtensions -contains $ext) { $Index = 0 }
+    elseif ($script:ExeExtensions -notcontains $ext -or -not [IcoBuilder]::CanExtractIcon($Path, $Index)) {
+        Write-Log "  [$Source] no icon $Index in $Path" -Level Debug
+        return $false
+    }
+    $script:SuppressAutoFill = $true
+    try {
+        $script:CurrentIconIndex = $Index
+        $radioIcon_AnyFile.Checked = $true
+        $iconPathTextbox.Text = $Path
+    }
+    finally { $script:SuppressAutoFill = $false }
+    Write-Log "  [$Source] accepted : $Path index $Index" -Level Debug
+    return $true
+}
+
+# -- Resolve the icon of any file and fill the left panel accordingly --
 function Resolve-FileIcon {
     # Depth : shortcuts followed so far (two shortcuts may point to each other)
     param([string]$FilePath, [int]$Depth = 0)
     if (-not [IO.File]::Exists($FilePath)) { return }
     $ext = [IO.Path]::GetExtension($FilePath).ToLower()
-    # ── Direct file types (image / executable) ──
+    Write-Log "Resolving icon for : $FilePath" -Level Debug
+    # An image or an executable is its own icon source
     if (Set-ResolvedIconSource $FilePath 0) { return }
-    # ── .lnk shortcut ──
-    if ($ext -eq '.lnk') {
-        Write-Log "Resolving icon for .lnk : $FilePath" -Level Debug
-        $iconPath = [ShortcutHelper]::GetIconPath($FilePath)
-        Write-Log "  .lnk IconPath : '$iconPath'" -Level Debug
-        # ADS-embedded icon (only case where base64 is truly unavoidable)
-        $adsIcon = Split-AdsIconLocation $iconPath
-        if ($null -ne $adsIcon) {
-            $adsHostPath = $adsIcon.HostPath
-            $adsBytes = $null
-            # Try the referenced ADS host first, then the dropped LNK itself as fallback
-            foreach ($adsSource in @($adsHostPath, $FilePath)) {
-                if ((-not (Test-StringEmpty $adsSource)) -and [IO.File]::Exists($adsSource)) {
-                    $adsBytes = [AdsHelper]::ReadStream($adsSource, $adsIcon.StreamName)
-                    if ($null -ne $adsBytes -and $adsBytes.Length -gt 0) {
-                        Write-Log "  ADS icon read from : $adsSource ($($adsBytes.Length) bytes)" -Level Debug
-                        break
-                    }
-                }
-            }
-            if ($null -ne $adsBytes -and $adsBytes.Length -gt 0) {
-                $radioIcon_Base64.Checked = $true
-                $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($adsBytes)
-                Write-Log "Icon resolved (.lnk ADS) : $($adsBytes.Length) bytes"
-                return
-            }
-        }
-        # Icon location from shortcut properties
-        if (-not (Test-StringEmpty $iconPath)) {
-            $cleanPath = [System.Environment]::ExpandEnvironmentVariables($iconPath)
-            $colonIdx  = $cleanPath.LastIndexOf(':')
-            if ($colonIdx -gt 2) { $cleanPath = $cleanPath.Substring(0, $colonIdx) }
-            if (Set-ResolvedIconSource $cleanPath ([ShortcutHelper]::GetIconIndex($FilePath))) { return }
-        }
-        # Recurse into shortcut target
-        $lnkTarget = [ShortcutHelper]::GetTargetPath($FilePath)
-        if ((-not (Test-StringEmpty $lnkTarget)) -and [IO.File]::Exists($lnkTarget)) {
-            if ($Depth -ge 8) {
-                Write-Log "Icon fallback stopped : shortcuts lead back to each other ($FilePath)" -Level Warning
-                return
-            }
-            Write-Log "Icon fallback to .lnk target : $lnkTarget" -Level Debug
-            Resolve-FileIcon $lnkTarget ($Depth + 1)
-        }
-        else {
-            # PIDL-based shortcut (Control Panel, shell folders, etc.)
-            try {
-                $shellPath = [ShortcutHelper]::GetParsedDisplayName($FilePath)
-                if (-not (Test-StringEmpty $shellPath)) {
-                    Write-Log "Icon fallback to .lnk PIDL : $shellPath" -Level Debug
-                    # Try standard icon resolution chain first (file-based reference)
-                    $resolvedIndex = 0
-                    $resolvedPath = [IconResolver]::GetIconLocation($shellPath, [ref]$resolvedIndex)
-                    if (Set-ResolvedIconSource $resolvedPath $resolvedIndex 'PIDL-IconLocation') { return }
-                    $resolvedPath = [IconResolver]::GetAssocDefaultIcon(([IO.Path]::GetExtension($shellPath)), [ref]$resolvedIndex)
-                    if (Set-ResolvedIconSource $resolvedPath $resolvedIndex 'PIDL-AssocDefault') { return }
-                    # CLSID registry DefaultIcon lookup
-                    $clsidMatches = [regex]::Matches($shellPath, '\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}')
-                    for ($ci = $clsidMatches.Count - 1; $ci -ge 0; $ci--) {
-                        $clsid = $clsidMatches[$ci].Value
-                        $clsidIconKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("CLSID\$clsid\DefaultIcon")
-                        if ($null -ne $clsidIconKey) {
-                            try {
-                                $iconVal = $clsidIconKey.GetValue($null) -as [string]
-                                if (-not (Test-StringEmpty $iconVal)) {
-                                    $ref = Split-IconReference $iconVal
-                                    Write-Log "  [PIDL-CLSID] $clsid -> $($ref.Path) index $($ref.Index)" -Level Debug
-                                    if (Set-ResolvedIconSource $ref.Path $ref.Index 'PIDL-CLSID') { return }
-                                }
-                            }
-                            finally { $clsidIconKey.Close() }
-                        }
-                    }
-                    # Bitmap extraction as last resort
-                    $shellBmp = [ShellDropHelper]::ExtractIconFromShellPath($shellPath)
-                    if ($null -ne $shellBmp) {
-                        $icoBytes = [IcoBuilder]::BuildFromBitmap($shellBmp)
-                        $shellBmp.Dispose()
-                        $radioIcon_Base64.Checked = $true
-                        $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($icoBytes)
-                        Write-Log "Icon resolved (.lnk PIDL bitmap) : $shellPath ($($icoBytes.Length) bytes)"
-                    }
-                    else { Write-Log "Icon extraction failed for PIDL : $shellPath" -Level Warning }
-                }
-                else { Write-Log "PIDL resolution returned empty for : $FilePath" -Level Warning }
-            }
-            catch { Write-Log "PIDL icon fallback failed : $($_.Exception.Message)" -Level Warning }
-        }
-        return
-    }
-    # ── .url internet shortcut (INI format with IconFile/IconIndex) ──
+    if ($ext -eq '.lnk') { Resolve-ShortcutIcon $FilePath $Depth; return }
     if ($ext -eq '.url') {
-        Write-Log "Resolving icon for .url : $FilePath" -Level Debug
+        # One without an icon of its own gets the icon of its type, below
         try {
-            $urlShortcut   = Read-UrlShortcut $FilePath
-            $iconFilePath  = $urlShortcut.IconFile
-            $iconFileIndex = $urlShortcut.IconIndex
-            if (-not (Test-StringEmpty $iconFilePath)) {
-                if (Set-ResolvedIconSource ([System.Environment]::ExpandEnvironmentVariables($iconFilePath)) $iconFileIndex) { return }
-            }
+            $urlShortcut = Read-UrlShortcut $FilePath
+            if (Set-ResolvedIconSource ([Environment]::ExpandEnvironmentVariables($urlShortcut.IconFile)) $urlShortcut.IconIndex) { return }
         } catch { Write-Log "Error reading .url : $($_.Exception.Message)" -Level Warning }
-        # .url with no IconFile falls through to generic resolution below
     }
-    # ── Generic resolution chain (for .url fallthrough and all other file types) ──
-    Write-Log "Resolving icon for : $FilePath ($ext)" -Level Debug
-    $shellSysIndex = 0
     if (-not (Test-StringEmpty $ext)) {
-        $resolvedIndex = 0
+        $index = 0
         # Step 1 : SHGetFileInfo SHGFI_ICONLOCATION
-        $resolvedPath = [IconResolver]::GetIconLocation($FilePath, [ref]$resolvedIndex)
-        $shellSysIndex = $resolvedIndex
+        $path = [IconResolver]::GetIconLocation($FilePath, [ref]$index)
+        $shellIndex = $index
         Write-Log "  [SHGetFileInfo] $([IconResolver]::LastDiagnostic)" -Level Debug
-        if (Set-ResolvedIconSource $resolvedPath $resolvedIndex 'SHGetFileInfo') { return }
+        if (Set-ResolvedIconSource $path $index 'SHGetFileInfo') { return }
         # Step 2 : AssocQueryString ASSOCSTR_DEFAULTICON
-        $resolvedPath = [IconResolver]::GetAssocDefaultIcon($ext, [ref]$resolvedIndex)
+        $path = [IconResolver]::GetAssocDefaultIcon($ext, [ref]$index)
         Write-Log "  [AssocDefaultIcon] $([IconResolver]::LastDiagnostic)" -Level Debug
-        if (Set-ResolvedIconSource $resolvedPath $resolvedIndex 'AssocDefaultIcon') { return }
-        # Step 3 : Registry - primary candidates first, then shell bitmap, then secondary
-        $regPrimaryCount = 0
-        $regCandidates = [IconResolver]::GetRegistryDefaultIcons($ext, [ref]$regPrimaryCount)
+        if (Set-ResolvedIconSource $path $index 'AssocDefaultIcon') { return }
+        # Step 3 : the registry, the icons of the type first, then those of the programs offered for it
+        $primaryCount = 0
+        $references = [IconResolver]::GetRegistryDefaultIcons($ext, [ref]$primaryCount)
         Write-Log "  [Registry] $([IconResolver]::LastDiagnostic)" -Level Debug
-        # Step 3a : try primary candidates (default ProgID, UserChoice)
-        for ($ci = 0; $ci -lt $regPrimaryCount; $ci++) {
-            $ref = Split-IconReference $regCandidates[$ci]
-            Write-Log "  [Registry primary] $($ref.Path) index $($ref.Index)" -Level Debug
-            if (Set-ResolvedIconSource $ref.Path $ref.Index 'Registry') { return }
+        for ($i = 0; $i -lt $references.Length; $i++) {
+            $icon = Split-IconReference $references[$i]
+            # The .ico of another program is no better than the icon the shell knows
+            if ($i -ge $primaryCount -and $shellIndex -gt 0 -and $icon.Path.EndsWith('.ico', [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (Set-ResolvedIconSource $icon.Path $icon.Index 'Registry') { return }
         }
-        # Step 3b : try secondary candidates (OpenWithProgids, conventional)
-        for ($ci = $regPrimaryCount; $ci -lt $regCandidates.Length; $ci++) {
-            $ref = Split-IconReference $regCandidates[$ci]
-            # Skip standalone .ico files from third-party apps when shell has a known icon
-            if ($shellSysIndex -gt 0 -and (-not (Test-StringEmpty $ref.Path))) {
-                $candExt = [IO.Path]::GetExtension($ref.Path).ToLower()
-                if ($candExt -eq '.ico') {
-                    Write-Log "  [Registry secondary] skipped .ico (shell sysIndex=$shellSysIndex available) : $($ref.Path)" -Level Debug
-                    continue
-                }
-            }
-            Write-Log "  [Registry secondary] $($ref.Path) index $($ref.Index)" -Level Debug
-            if (Set-ResolvedIconSource $ref.Path $ref.Index 'Registry') { return }
-        }
-        # Step 4 : Snap-in CLSID icon for .msc console files
+        # Step 4 : the snap-in of a console file
         if ($ext -eq '.msc') {
             try {
-                $mscContent = [IO.File]::ReadAllText($FilePath)
-                $clsidMatch = [regex]::Match($mscContent, 'CLSID\s*=\s*"(\{[0-9a-fA-F\-]+\})"')
-                if ($clsidMatch.Success) {
-                    $snapinClsid = $clsidMatch.Groups[1].Value
-                    Write-Log "  [MscSnapIn] CLSID : $snapinClsid" -Level Debug
-                    $clsidIconKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("CLSID\$snapinClsid\DefaultIcon")
-                    if ($null -ne $clsidIconKey) {
-                        try {
-                            $iconVal = $clsidIconKey.GetValue($null) -as [string]
-                            if (-not (Test-StringEmpty $iconVal)) {
-                                $ref = Split-IconReference $iconVal
-                                Write-Log "  [MscSnapIn] DefaultIcon : $($ref.Path) index $($ref.Index)" -Level Debug
-                                if (Set-ResolvedIconSource $ref.Path $ref.Index 'MscSnapIn') { return }
-                            }
-                        } finally { $clsidIconKey.Close() }
-                    }
-                }
-                else { Write-Log "  [MscSnapIn] no CLSID found in XML" -Level Debug }
-            }
-            catch { Write-Log "  [MscSnapIn] parse failed : $($_.Exception.Message)" -Level Debug }
-        }
-        # Step 5 : Shell had a valid sysIndex - use JUMBO bitmap
-        if ($shellSysIndex -gt 0) {
-            Write-Log "  [ShellDirect] sysIndex=$shellSysIndex, all registry failed, extracting JUMBO bitmap" -Level Debug
-            $shellBmp = [IconResolver]::ExtractShellIcon($FilePath)
-            Write-Log "  [ShellDirect] $([IconResolver]::LastDiagnostic)" -Level Debug
-            if ($null -ne $shellBmp) {
-                $bmpWidth = $shellBmp.Width; $bmpHeight = $shellBmp.Height
-                $icoBytes = [IcoBuilder]::BuildFromBitmap($shellBmp)
-                $shellBmp.Dispose()
-                $radioIcon_Base64.Checked = $true
-                $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($icoBytes)
-                Write-Log "Icon resolved (shell direct, sysIndex=$shellSysIndex) : $FilePath (${bmpWidth}x${bmpHeight})" -Level Info
-                return
-            }
+                $snapIn = [regex]::Match([IO.File]::ReadAllText($FilePath), 'CLSID\s*=\s*"(\{[0-9a-fA-F\-]+\})"')
+                if ($snapIn.Success -and (Set-ClassIconSource $snapIn.Groups[1].Value 'MscSnapIn')) { return }
+            } catch { Write-Log "  [MscSnapIn] $($_.Exception.Message)" -Level Debug }
         }
     }
-    # Step 6 : Last resort - shell bitmap without prior sysIndex
-    Write-Log "  [ShellBitmap] all prior steps failed, extracting shell bitmap" -Level Debug
-    $shellBmp = [IconResolver]::ExtractShellIcon($FilePath)
-    Write-Log "  [ShellBitmap] $([IconResolver]::LastDiagnostic)" -Level Debug
-    if ($null -ne $shellBmp) {
-        $bmpWidth = $shellBmp.Width; $bmpHeight = $shellBmp.Height
-        $icoBytes = [IcoBuilder]::BuildFromBitmap($shellBmp)
-        $shellBmp.Dispose()
-        $radioIcon_Base64.Checked = $true
-        $TextboxIcon_Base64.Text = [System.Convert]::ToBase64String($icoBytes)
-        Write-Log "Icon resolved (shell bitmap fallback) : $FilePath (${bmpWidth}x${bmpHeight})" -Level Info
-        return
-    }
-    Write-Log "Could not resolve icon for : $FilePath" -Level Warning
+    # Step 5 : the image the shell shows
+    [void](Set-BitmapIconSource ([IconResolver]::ExtractShellIcon($FilePath)) $FilePath)
 }
 
-# ── A .cpl target brings its own icon, embedded, whatever the icon source held ──
+# -- The icon of a shortcut : its own, else that of what it points to --
+function Resolve-ShortcutIcon {
+    param([string]$LnkPath, [int]$Depth)
+    $icoBytes = Read-AdsIcon $LnkPath
+    if ($null -ne $icoBytes) {
+        Set-Base64IconSource $icoBytes
+        Write-Log "Icon taken from the stream of a shortcut : $($icoBytes.Length) bytes"
+        return
+    }
+    $iconPath = [Environment]::ExpandEnvironmentVariables([ShortcutHelper]::GetIconPath($LnkPath))
+    # A stream that cannot be read : the file it is in
+    $colon = $iconPath.LastIndexOf(':')
+    if ($colon -gt 2) { $iconPath = $iconPath.Substring(0, $colon) }
+    if (Set-ResolvedIconSource $iconPath ([ShortcutHelper]::GetIconIndex($LnkPath))) { return }
+    $target = [ShortcutHelper]::GetTargetPath($LnkPath)
+    if ([IO.File]::Exists($target)) {
+        if ($Depth -ge 8) { Write-Log "Icon fallback stopped : shortcuts lead back to each other ($LnkPath)" -Level Warning; return }
+        Write-Log "Icon fallback to the target of the shortcut : $target" -Level Debug
+        Resolve-FileIcon $target ($Depth + 1)
+        return
+    }
+    # An item of the shell (Control Panel, Recycle Bin...)
+    try {
+        $shellPath = [ShortcutHelper]::GetItemPath($LnkPath)
+        if (Test-StringEmpty $shellPath) { Write-Log "Shortcut to nothing : $LnkPath" -Level Warning; return }
+        Write-Log "Icon fallback to the item of the shell : $shellPath" -Level Debug
+        $index = 0
+        $path = [IconResolver]::GetIconLocation($shellPath, [ref]$index)
+        if (Set-ResolvedIconSource $path $index 'Item') { return }
+        $classes = [regex]::Matches($shellPath, '\{[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}')
+        for ($i = $classes.Count - 1; $i -ge 0; $i--) { if (Set-ClassIconSource $classes[$i].Value 'ItemClass') { return } }
+        [void](Set-BitmapIconSource ([ShellDropHelper]::ExtractIconFromShellPath($shellPath)) $shellPath)
+    }
+    catch { Write-Log "Icon of the item of the shell not found : $($_.Exception.Message)" -Level Warning }
+}
+
+# -- A .cpl target brings its own icon, embedded, whatever the icon source held --
 # (Target Default would show the generic .cpl icon). Done once per target set.
 function Set-CplIconSource {
     param([string]$CplPath)
@@ -4834,53 +3933,46 @@ function Get-CplFullPath {
     return $CplFilePath
 }
 
-# Resolve a .cpl file to its Control Panel namespace item (shell path + display name).
+# Resolve a .cpl file to its Control Panel namespace item (shell path + display name) : the first
+# one whose module or icon is that file, else whose icon file has a name starting like its own
+# (Firewall.cpl : FirewallControlPanel.dll).
 # Each item is looked up once per session : walking the Control Panel takes about 400 ms.
 function Resolve-CplControlPanelItem {
     param([string]$CplFilePath)
     $CplFilePath = Get-CplFullPath $CplFilePath
     $cacheKey = $CplFilePath.ToLowerInvariant()
     if ($script:CplItemCache.ContainsKey($cacheKey)) { return $script:CplItemCache[$cacheKey] }
-    $CplFileName = [IO.Path]::GetFileName($CplFilePath).ToLower()
-    $CplBaseName = [IO.Path]::GetFileNameWithoutExtension($CplFilePath).ToLower()
-    $CplShellApp = New-Object -ComObject Shell.Application
-    $CplNamespace = $CplShellApp.Namespace('shell:ControlPanelFolder')
-    $MatchedResult = $null
-    foreach ($ControlPanelItem in $CplNamespace.Items()) {
-        $ControlPanelItemPath = $ControlPanelItem.Path
-        $AllGuidsInPath = [regex]::Matches($ControlPanelItemPath, '\{[0-9A-Fa-f\-]+\}')
-        foreach ($GuidMatch in $AllGuidsInPath) {
-            $CandidateGuid = $GuidMatch.Value
-            $InprocRegistryKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("CLSID\$CandidateGuid\InprocServer32")
-            if ($InprocRegistryKey) {
-                $ModulePath = $InprocRegistryKey.GetValue($null, ''); $InprocRegistryKey.Close()
-                if ($ModulePath -and [IO.Path]::GetFileName($ModulePath).ToLower() -eq $CplFileName) {
-                    $MatchedResult = @{ Name = $ControlPanelItem.Name; Path = $ControlPanelItemPath }; break
-                }
-            }
-            $DefaultIconKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey("CLSID\$CandidateGuid\DefaultIcon")
-            if ($DefaultIconKey) {
-                $IconValue = $DefaultIconKey.GetValue($null, ''); $DefaultIconKey.Close()
-                if ($IconValue -and $IconValue.ToLower().Contains($CplBaseName)) {
-                    $MatchedResult = @{ Name = $ControlPanelItem.Name; Path = $ControlPanelItemPath }; break
-                }
-            }
+    $cplName  = [IO.Path]::GetFileName($CplFilePath)
+    $baseName = [IO.Path]::GetFileNameWithoutExtension($CplFilePath)
+    $found = $null; $namedAlike = $null
+    $shell = New-Object -ComObject Shell.Application
+    $controlPanel = $shell.Namespace('shell:ControlPanelFolder')
+    foreach ($item in $controlPanel.Items()) {
+        $itemPath = $item.Path
+        foreach ($class in [regex]::Matches($itemPath, '\{[0-9A-Fa-f\-]+\}')) {
+            $classKey = "HKEY_CLASSES_ROOT\CLSID\$($class.Value)"
+            $module   = [string][Microsoft.Win32.Registry]::GetValue("$classKey\InprocServer32", '', '') -replace '^.*[\\/]', ''
+            $iconFile = [string][Microsoft.Win32.Registry]::GetValue("$classKey\DefaultIcon", '', '') -replace '^.*[\\/]', '' -replace '"?\s*,\s*-?\d+\s*$', ''
+            if ($module -eq $cplName -or $iconFile -eq $cplName) { $found = @{ Name = $item.Name; Path = $itemPath }; break }
+            if ($null -eq $namedAlike -and $iconFile.StartsWith($baseName, [StringComparison]::OrdinalIgnoreCase)) { $namedAlike = @{ Name = $item.Name; Path = $itemPath } }
         }
-        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($ControlPanelItem)
-        if ($MatchedResult) { break }
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($item)
+        if ($null -ne $found) { break }
     }
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($CplNamespace)
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($CplShellApp)
-    $script:CplItemCache[$cacheKey] = $MatchedResult
-    return $MatchedResult
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($controlPanel)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    if ($null -eq $found) { $found = $namedAlike }
+    if ($null -eq $found) { Write-Log "No Control Panel item for $CplFilePath" -Level Debug }
+    $script:CplItemCache[$cacheKey] = $found
+    return $found
 }
 
-# ── Split a pasted string into target path and arguments ──
+# -- Split a pasted string into target path and arguments --
 function Split-TargetAndArguments {
     param([string]$RawInput)
     $raw = $RawInput.Trim()
     if ($raw.Length -eq 0) { return @{ Target = ''; Arguments = '' } }
-    # ── Case 1 : Quoted path at the start ──
+    # -- Case 1 : Quoted path at the start --
     $firstChar = $raw[0]
     if ($firstChar -eq '"' -or $firstChar -eq "'") {
         $closeIdx = $raw.IndexOf($firstChar, 1)
@@ -4891,7 +3983,7 @@ function Split-TargetAndArguments {
             return @{ Target = $target; Arguments = $remainder }
         }
     }
-    # ── Case 2 : Find executable extension boundaries ──
+    # -- Case 2 : Find executable extension boundaries --
     $allMatches = $script:ExtSplitRegex.Matches($raw)
     if ($allMatches.Count -gt 0) {
         # Pass 1 : try each match, check if the candidate path exists on disk
@@ -4924,7 +4016,7 @@ function Split-TargetAndArguments {
         $remainder = if ($splitPos -lt $raw.Length) { $raw.Substring($splitPos).TrimStart() } else { '' }
         return @{ Target = $target; Arguments = $remainder }
     }
-    # ── Case 3 : No extension found, try to resolve first token via PATH ──
+    # -- Case 3 : No extension found, try to resolve first token via PATH --
     $spaceIdx = $raw.IndexOf(' ')
     if ($spaceIdx -gt 0) {
         if ($null -eq $script:PathDirs) {
@@ -4947,11 +4039,11 @@ function Split-TargetAndArguments {
             return @{ Target = $firstToken; Arguments = $raw.Substring($argsStart).TrimStart() }
         }
     }
-    # ── Case 4 : Cannot determine split point, everything is the target ──
+    # -- Case 4 : Cannot determine split point, everything is the target --
     return @{ Target = $raw; Arguments = '' }
 }
 
-# ── Apply target/arguments split to the textboxes ──
+# -- Apply target/arguments split to the textboxes --
 function Invoke-TargetSplit {
     param([string]$Text)
     if ($Text -eq $script:DeclinedSplitText) { return }
@@ -4987,195 +4079,91 @@ function Invoke-TargetSplit {
     }
 }
 
-# ── Process a dropped file based on zone ──
+# -- Process a dropped file based on zone --
 function Invoke-ZoneDrop {
     param([string]$FilePath, [string]$Zone)
-    $form.UseWaitCursor = $true
-    $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-    [System.Windows.Forms.Application]::DoEvents()
-    try {
     if (Test-StringEmpty $Zone) { return }
     Write-Log "Drop received : '$FilePath' on zone '$Zone'"
-    $ext = [System.IO.Path]::GetExtension($FilePath).ToLower()
-    switch ($Zone) {
-        'icon' {
-            $script:SuppressPreviewUpdate = $true
-            try { Resolve-FileIcon $FilePath }
-            finally {
-                $script:SuppressPreviewUpdate = $false
-                Update-IconPreview
-            }
-        }
-        'target' {
-            if ($ext -eq '.lnk') {
-                $lnkTarget = [ShortcutHelper]::GetTargetPath($FilePath)
-                if (-not (Test-StringEmpty $lnkTarget)) {
-                    $script:SuppressTargetSplit = $true
-                    try {
-                        $textTarget.Text = $lnkTarget
-                        $lnkArgs = [ShortcutHelper]::GetArguments($FilePath)
-                        if (-not (Test-StringEmpty $lnkArgs)) { $textArgs.Text = $lnkArgs }
-                        $lnkWorkDir = [ShortcutHelper]::GetWorkingDirectory($FilePath)
-                        if (-not (Test-StringEmpty $lnkWorkDir)) { $textWorkDir.Text = $lnkWorkDir }
-                        try {
-                            $lnkDesc = [ShortcutHelper]::GetDescription($FilePath)
-                            if (-not (Test-StringEmpty $lnkDesc)) { $textDescription.Text = $lnkDesc }
-                        } catch {}
-                        try {
-                            $lnkAumid = [ShortcutHelper]::GetAppUserModelId($FilePath)
-                            if (-not (Test-StringEmpty $lnkAumid)) { $textAumid.Text = $lnkAumid }
-                        } catch {}
-                    }
-                    finally { $script:SuppressTargetSplit = $false }
-                    Write-Log "Target resolved from .lnk : $lnkTarget"
-                    # Auto-fill icon : a .cpl's own, else Target Default if icon source is currently empty
-                    if ($lnkTarget.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($lnkTarget)) {
-                        Set-CplIconSource $lnkTarget
-                    }
-                    elseif (Test-IconSourceEmpty) {
-                        $radioIcon_TargetDefault.Checked = $true
-                    }
-                }
-                else {
-                    # PIDL-based shortcut
-                    try {
-                        $shellPath = [ShortcutHelper]::GetParsedDisplayName($FilePath)
-                        if (-not (Test-StringEmpty $shellPath)) {
-                            $script:SuppressTargetSplit = $true
-                            $textTarget.Text = $shellPath
-                            $script:SuppressTargetSplit = $false
-                            Write-Log "Target resolved from .lnk (PIDL) : $shellPath"
-                        }
-                    }
-                    catch { Write-Log "PIDL resolution failed on target drop : $($_.Exception.Message)" -Level Warning }
-                    # Auto-fill icon : switch to Target Default if icon source is currently empty
-                    if (Test-IconSourceEmpty) {
-                        $radioIcon_TargetDefault.Checked = $true
-                    }
+    Set-BusyCursor $true
+    try {
+        switch ($Zone) {
+            'icon' {
+                $script:SuppressPreviewUpdate = $true
+                try { Resolve-FileIcon $FilePath }
+                finally {
+                    $script:SuppressPreviewUpdate = $false
+                    Update-IconPreview
                 }
             }
-            elseif ($ext -eq '.url') {
-                try {
-                    $urlValue = (Read-UrlShortcut $FilePath).Url
-                    if (-not (Test-StringEmpty $urlValue)) {
-                        $textTarget.Text = $urlValue
-                        Write-Log "Target resolved from .url : $urlValue"
-                    }
-                }
-                catch { Write-Log "Error reading .url for target : $($_.Exception.Message)" -Level Warning }
-            }
-            else {
-                $textTarget.Text = $FilePath
-                # Auto-fill icon
-                if ($ext -eq '.cpl') {
-                    Set-CplIconSource $FilePath
-                }
-                elseif ($ext -eq '.msc') {
-                    # .msc icons aren't usable via Any File (they render as invalid) :
-                    # always fall back to the Target icon source.
-                    $radioIcon_TargetDefault.Checked = $true
-                }
-                elseif (Test-IconSourceEmpty) {
-                    $radioIcon_TargetDefault.Checked = $true
-                }
-                # Auto-fill working directory if empty
-                if (Test-StringEmpty (Get-CleanInput $textWorkDir.Text)) {
-                    if ([IO.Directory]::Exists($FilePath)) {
-                        $textWorkDir.Text = $FilePath
-                    }
-                    else {
-                        $textWorkDir.Text = [IO.Path]::GetDirectoryName($FilePath)
-                    }
-                }
-            }
-        }
-        'workdir' {
-            if ($ext -eq '.lnk') {
-                $lnkWorkDir = [ShortcutHelper]::GetWorkingDirectory($FilePath)
-                if (-not (Test-StringEmpty $lnkWorkDir)) {
-                    $textWorkDir.Text = $lnkWorkDir
-                    Write-Log "WorkDir resolved from .lnk property : $lnkWorkDir"
-                }
-                else {
-                    # Fallback : derive from the shortcut's target path
-                    $lnkTarget = [ShortcutHelper]::GetTargetPath($FilePath)
-                    if ((-not (Test-StringEmpty $lnkTarget)) -and [IO.File]::Exists($lnkTarget)) {
-                        $textWorkDir.Text = [IO.Path]::GetDirectoryName($lnkTarget)
-                        Write-Log "WorkDir derived from .lnk target : $($textWorkDir.Text)"
-                    }
-                    else {
-                        # Last resort : directory containing the .lnk itself
-                        $textWorkDir.Text = [IO.Path]::GetDirectoryName($FilePath)
-                        Write-Log "WorkDir fallback to .lnk location : $($textWorkDir.Text)" -Level Debug
-                    }
-                }
-            }
-            else {
-                $dir = if ([IO.Directory]::Exists($FilePath)) { $FilePath }
-                       else { [IO.Path]::GetDirectoryName($FilePath) }
-                $textWorkDir.Text = $dir
-            }
-        }
-        'lnk' {
-            $hasExistingFields = -not (Test-StringEmpty (Get-CleanInput $textTarget.Text))
-            if ($hasExistingFields) { $script:SuppressAutoFill = $true }
-            try {
-                $shortcutExt = if ($script:IsUrlTarget) { '.url' } else { '.lnk' }
-                if ($ext -eq '.lnk' -or $ext -eq '.url') {
-                    $textLnkPath.Text = $FilePath
-                }
-                elseif ([System.IO.Directory]::Exists($FilePath)) {
-                    # A folder is where the shortcut goes, named after the target
-                    $shortcutName = Get-TargetShortcutName (Get-CleanInput $textTarget.Text) (Get-ActiveDescription)
-                    $textLnkPath.Text = [System.IO.Path]::Combine($FilePath, $shortcutName + $shortcutExt)
-                }
-                else {
-                    $lnkDir  = [System.IO.Path]::GetDirectoryName($FilePath)
-                    $lnkName = [System.IO.Path]::GetFileNameWithoutExtension($FilePath) + $shortcutExt
-                    $textLnkPath.Text = [System.IO.Path]::Combine($lnkDir, $lnkName)
-                }
-            }
-            finally {
-                if ($hasExistingFields) { $script:SuppressAutoFill = $false }
-            }
+            'target'  { Set-DroppedTarget $FilePath }
+            'workdir' { $textWorkDir.Text = Get-FolderOf $FilePath }
+            'lnk'     { Set-DroppedLocation $FilePath }
         }
     }
-    }
-    finally {
-        $form.UseWaitCursor = $false
-        $form.Cursor = [System.Windows.Forms.Cursors]::Default
-    }
+    catch { Write-Log "Drop error : $($_.Exception.Message)" -Level Error }
+    finally { Set-BusyCursor $false }
 }
 
-# ── Write ICO bytes to an NTFS Alternate Data Stream named after its content ──
-function Write-AdsIcon {
-    param([string]$FilePath, [byte[]]$IcoBytes)
-    $streamName = [ShortcutHelper]::IconStreamName($IcoBytes)
-    [AdsHelper]::WriteStream($FilePath, $streamName, $IcoBytes)
-    Write-Log "ADS icon written to : ${FilePath}:$streamName ($($IcoBytes.Length) bytes)" -Level Debug
-}
-
-# ── Host file and stream name of an icon location in an NTFS ADS, or $null ──
-function Split-AdsIconLocation {
-    param([string]$IconPath)
-    if (Test-StringEmpty $IconPath) { return $null }
-    if ([Environment]::ExpandEnvironmentVariables($IconPath) -match '^(.{3,}):([^\\/:]+)$') { return @{ HostPath = $Matches[1]; StreamName = $Matches[2] } }
-    return $null
-}
-
-# ── Verify the ADS icon stream a shortcut points to exists and return its length ──
-function Get-AdsIconLength {
+# -- A file given as the target (dropped, chosen or picked) : a shortcut gives what it points to --
+function Set-DroppedTarget {
     param([string]$FilePath)
-    try { $adsIcon = Split-AdsIconLocation ([ShortcutHelper]::GetIconPath($FilePath)) } catch { return -1 }
-    if ($null -eq $adsIcon) { return -1 }
-    return [AdsHelper]::GetStreamLength($adsIcon.HostPath, $adsIcon.StreamName)
+    $ext    = [IO.Path]::GetExtension($FilePath).ToLower()
+    $target = $FilePath
+    if ($ext -eq '.lnk') { $target = Get-ShortcutTarget $FilePath }
+    elseif ($ext -eq '.url') { $target = (Read-UrlShortcut $FilePath).Url }
+    if (Test-StringEmpty $target) { Write-Log "The shortcut points to nothing : $FilePath" -Level Warning; return }
+    Set-TargetText $target
+    if ($ext -eq '.url') { return }
+    if ($ext -eq '.lnk') {
+        # What the shortcut leaves empty stays as it was
+        $script:ImportedAumid = [string][ShortcutHelper]::GetAppUserModelId($FilePath)
+        $arguments = [ShortcutHelper]::GetArguments($FilePath)
+        $folder    = [ShortcutHelper]::GetWorkingDirectory($FilePath)
+        $comment   = [ShortcutHelper]::GetDescription($FilePath)
+        if (-not (Test-StringEmpty $arguments)) { $textArgs.Text = $arguments }
+        if (-not (Test-StringEmpty $folder))    { $textWorkDir.Text = $folder }
+        if (-not (Test-StringEmpty $comment))   { $textDescription.Text = $comment }
+        if (-not (Test-StringEmpty $script:ImportedAumid)) { $textAumid.Text = $script:ImportedAumid }
+    }
+    elseif ((Test-StringEmpty $textWorkDir.Text) -and ([IO.File]::Exists($FilePath) -or [IO.Directory]::Exists($FilePath))) { $textWorkDir.Text = Get-FolderOf $FilePath }
+    # The icon : a .cpl's own; the target's for a console, whose file holds none that can be read
+    if ($target.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase)) { Set-CplIconSource $target }
+    elseif ($ext -eq '.msc' -or (Test-IconSourceEmpty)) { $radioIcon_TargetDefault.Checked = $true }
 }
 
-# ── Recursive dark scrollbar applicator ──
+# -- The folder a file, a folder or a shortcut works in --
+function Get-FolderOf {
+    param([string]$Path)
+    if ([IO.Directory]::Exists($Path)) { return $Path }
+    if ($Path.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) {
+        $folder = [ShortcutHelper]::GetWorkingDirectory($Path)
+        if (-not (Test-StringEmpty $folder)) { return $folder }
+        $target = [ShortcutHelper]::GetTargetPath($Path)
+        if ([IO.File]::Exists($target)) { return [IO.Path]::GetDirectoryName($target) }
+    }
+    return [IO.Path]::GetDirectoryName($Path)
+}
+
+# -- A file or a folder given as the shortcut's location : an existing shortcut is edited, a folder
+#    receives the shortcut, named after the target, a file gives its place and its name --
+function Set-DroppedLocation {
+    param([string]$FilePath)
+    $shortcutExt = if ($script:IsUrlTarget) { '.url' } else { '.lnk' }
+    $location = if ([IO.Directory]::Exists($FilePath)) {
+        [IO.Path]::Combine($FilePath, (Get-TargetShortcutName (Get-CleanInput $textTarget.Text) (Get-ActiveDescription)) + $shortcutExt)
+    }
+    elseif (@('.lnk', '.url') -contains [IO.Path]::GetExtension($FilePath).ToLower()) { $FilePath }
+    else { [IO.Path]::ChangeExtension($FilePath, $shortcutExt) }
+    # Fields already filled in are kept
+    $script:SuppressAutoFill = -not (Test-StringEmpty $textTarget.Text)
+    try { $textLnkPath.Text = $location } finally { $script:SuppressAutoFill = $false }
+}
+
+# -- Recursive dark scrollbar applicator --
 function Set-DarkScrollbars {
     param([System.Windows.Forms.Control]$Root, [bool]$Dark)
     [DarkMode]::SetAppMode($Dark)
-    $types = @('TextBox','RichTextBox','FlowLayoutPanel','Panel','CheckedListBox')
+    $types = @('TextBox','TwoBarTextBox','RichTextBox','FlowLayoutPanel','Panel','CheckedListBox')
     $queue = New-Object System.Collections.Queue
     $queue.Enqueue($Root)
     while ($queue.Count -gt 0) {
@@ -5187,7 +4175,7 @@ function Set-DarkScrollbars {
     }
 }
 
-#region ── START MENU SHORTCUT (ADS-embedded icon) ─
+#region -- START MENU SHORTCUT (ADS-embedded icon) -
 
 Update-LoadingPopup 55 "Loading..."
 
@@ -5195,30 +4183,40 @@ Update-LoadingPopup 55 "Loading..."
 $taskIconStream = New-Object System.IO.MemoryStream(,$script:AppIcoBytes)
 $taskIcon       = New-Object System.Drawing.Icon($taskIconStream)
 
-if (-not (Test-StringEmpty $batFile)) {
-    $startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
-    $needsUpdate = $true
-    if ([IO.File]::Exists($startMenuLnk)) {
-        try {
-            $script:UserPinnedStartMenu = [ShortcutHelper]::GetDescription($startMenuLnk).Contains('[UserPinned]')
-            $needsUpdate = [ShortcutHelper]::GetTargetPath($startMenuLnk) -ne $batFile
-        } catch {}
+# -- Shortcuterie's own shortcut in the Start Menu --
+# Written at each start, for the icon and the pin of the window, and removed at the end unless Kept
+function Save-StartMenuShortcut {
+    param([bool]$Kept)
+    if (Test-StringEmpty $batFile) { return }
+    $path = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
+    $stageDirectory = $null
+    try {
+        $stageDirectory = New-StagingDirectory
+        $staged = [IO.Path]::Combine($stageDirectory, $script:LnkName)
+        [ShortcutHelper]::Create($staged, (New-Object ShortcutData -Property @{
+            TargetPath  = $batFile
+            AppId       = $script:AppId
+            Description = "$($script:AppName) v$($script:Version)$(if ($Kept) { ' [UserPinned]' })" }))
+        Remove-OldIconStream (Write-ShortcutFile $staged $script:AppIcoBytes $path)
+        $script:UserPinnedStartMenu = $Kept
+        Write-Log "Start Menu shortcut written ($(if ($Kept) { 'kept' } else { 'temporary' }))"
     }
-    # A kept shortcut follows the script when it moves, and stays kept
-    if ($needsUpdate) {
-        $startMenuDescription = "$($script:AppName) v$($script:Version)"
-        if ($script:UserPinnedStartMenu) { $startMenuDescription += ' [UserPinned]' }
-        try {
-            [ShortcutHelper]::CreateWithEmbeddedIcon(
-                $startMenuLnk, $batFile, "", $script:AppIcoBytes, $script:AppId, $startMenuDescription)
-            Write-AdsIcon -FilePath $startMenuLnk -IcoBytes $script:AppIcoBytes
-            if ($script:UserPinnedStartMenu) { Write-Log "Kept Start Menu shortcut pointed to this script : $batFile" }
-            else                             { Write-Log "Auto-registered Start Menu shortcut with ADS icon (temporary)" }
-        } catch { Write-Log "Failed to auto-register shortcut : $_" -Level Warning }
-    }
+    catch { Write-Log "Failed to write the Start Menu shortcut : $($_.Exception.Message)" -Level Warning }
+    finally { Remove-StagingDirectory $stageDirectory }
 }
 
-#region ── MAIN FORM ─
+$startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
+$startMenuTarget = ''
+if ([IO.File]::Exists($startMenuLnk)) {
+    try {
+        $script:UserPinnedStartMenu = [ShortcutHelper]::GetDescription($startMenuLnk).Contains('[UserPinned]')
+        $startMenuTarget = [ShortcutHelper]::GetTargetPath($startMenuLnk)
+    } catch {}
+}
+# A kept shortcut follows the script when it moves, and stays kept
+if ($startMenuTarget -ne $batFile) { Save-StartMenuShortcut $script:UserPinnedStartMenu }
+
+#region -- MAIN FORM -
 
 Update-LoadingPopup 60 "Loading..."
 
@@ -5245,7 +4243,7 @@ $form.Add_Paint({
     $e.Graphics.DrawRectangle($pen, 0, 0, $s.ClientSize.Width - 1, $s.ClientSize.Height - 1)
 })
 
-#region ── TITLE BAR ─
+#region -- TITLE BAR -
 
 $titleBar = gen $null "Win11TitleBar" "Dock=Top" "BackColor=240 240 240"
 $titleBar.Height = $titleBarHeight
@@ -5253,15 +4251,7 @@ $titleBar.Height = $titleBarHeight
 # Title bar icon with high-quality zoom (DPI-aware via custom paint)
 $iconBox = gen $titleBar "PictureBox" 8 ([int](($titleBarHeight-20)/2)) 20 20 "SizeMode=Normal" "BackColor=240 240 240"
 $iconBox.Tag = $iconImage
-$iconBox.Add_Paint({
-    param($s, $e)
-    $g = $e.Graphics
-    $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-    $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-    $g.DrawImage($s.Tag, 0, 0, $s.Width, $s.Height)
-})
+$iconBox.Add_Paint($script:ImagePaintHandler)
 Enable-HitTestPassThrough $iconBox
 
 # Title label (explicit font : leaf control)
@@ -5309,43 +4299,21 @@ $btnReset.Add_Click({
     $script:SuppressPreviewUpdate = $true
     $script:SuppressTargetSplit   = $true
     try {
-        # Right panel
-        $textTarget.Text      = ""
-        $textArgs.Text        = ""
-        $textWorkDir.Text     = ""
-        $textDescription.Text = ""
-        $textAumid.Text       = ""
-        $textLnkPath.Text     = ""
-        $labelLnkInfo.Text    = ""
-        $labelExplorerWarn.Text = ""
-        # Left panel
+        foreach ($box in @($textTarget, $textArgs, $textWorkDir, $textDescription, $textAumid, $textLnkPath, $iconPathTextbox, $TextboxIcon_Base64)) { $box.Text = '' }
+        $labelLnkInfo.Text = ''
         $radioIcon_TargetDefault.Checked = $true
-        $iconPathTextbox.Text            = ""
-        $TextboxIcon_Base64.Text   = ""
-        $radioEmbedIcon.Checked    = $true
-        $script:CurrentIconIndex    = 0
-        $script:CurrentExeIconCount = 0
-        $script:BuiltIconMenuPath   = $null
-        $script:ArgsFromAutoSplit    = $false
-        $script:PreviousTargetText   = ""
-        $script:DeclinedSplitText    = $null
-        $script:LastPinnedTaskbarFile = ""
-        if ($null -ne $script:ShellTargetIconCache) {
-            try { $script:ShellTargetIconCache.Dispose() } catch {}
-            $script:ShellTargetIconCache = $null
-        }
-        # Reset special modes
-        $script:IsShellTarget = $true
-        Set-SpecialTargetMode 'Shell' $false
-        $script:IsUrlTarget = $true
-        Set-SpecialTargetMode 'Url' $false
+        $radioEmbedIcon.Checked   = $true
+        $script:CurrentIconIndex  = 0
+        $script:ArgsFromAutoSplit = $false
+        $script:DeclinedSplitText = $null
+        $script:SavedFields       = ''
+        $script:LastPinnedFile    = ''
     }
     finally {
         $script:SuppressAutoFill      = $false
         $script:SuppressPreviewUpdate = $false
         $script:SuppressTargetSplit   = $false
         Update-IconPreview
-        Update-ArgsLength
         Update-CreateButtonState
     }
     Write-Log "Interface reset by user"
@@ -5365,7 +4333,7 @@ $btnAbout.Add_Resize({
     $h = $this.Height
     $inset = [int](($w - ($w * $script:notchBottomWidth / $script:notchTopWidth)) / 2)
     $path = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $path.AddPolygon(@(
+    $path.AddPolygon([System.Drawing.Point[]]@(
         (New-Object System.Drawing.Point(0, 0)),
         (New-Object System.Drawing.Point($w, 0)),
         (New-Object System.Drawing.Point(($w - $inset), $h)),
@@ -5383,8 +4351,7 @@ $btnAbout.Add_Paint({
         $g = $e.Graphics
         $g.SmoothingMode     = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-        $borderC = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(70,70,70) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
-        $borderPen = New-Object System.Drawing.Pen($borderC, 1)
+        $borderPen = New-Object System.Drawing.Pen((Get-ModeColor 70,70,70 180,180,180), 1)
         $ins = [int](($s.Width - ($s.Width * $script:notchBottomWidth / $script:notchTopWidth)) / 2)
         $g.DrawLine($borderPen, 0, 0, $ins, $s.Height-1)
         $g.DrawLine($borderPen, $ins, $s.Height-1, $s.Width-$ins, $s.Height-1)
@@ -5409,79 +4376,47 @@ $btnAbout.Add_MouseLeave({ $this.BackColor = $script:AboutNormalColor; $this.Inv
 
 $btnAbout.Add_Click({
     try {
-        $isDk   = $script:IsDarkMode
-        $bgCol  = if ($isDk) { [System.Drawing.Color]::FromArgb(45,45,48) }    else { [System.Drawing.Color]::FromArgb(243,243,243) }
-        $fgCol  = if ($isDk) { [System.Drawing.Color]::White }                  else { [System.Drawing.Color]::Black }
-        $hdrBg  = if ($isDk) { [System.Drawing.Color]::FromArgb(32,32,32) }    else { [System.Drawing.Color]::White }
-        $subFg  = if ($isDk) { [System.Drawing.Color]::FromArgb(170,170,170) } else { [System.Drawing.Color]::FromArgb(120,120,120) }
-        # About dialog
+        $bgCol = Get-ModeColor 45,45,48 243,243,243
+        $fgCol = Get-ModeColor 255,255,255 0,0,0
+        $hdrBg = Get-ModeColor 32,32,32 255,255,255
+        $subFg = Get-ModeColor 170,170,170 120,120,120
+        $edge  = Get-ModeColor 80,80,80 180,180,180
         $aboutForm = gen $null "CustomForm" "About" 0 0 380 310 "StartPosition=CenterParent" 'MaximizeBox=$false' 'MinimizeBox=$false' 'FormBorderStyle=FixedDialog' "BackColor=$bgCol" "ForeColor=$fgCol"
         $aboutForm.SuspendLayout()
         $aboutForm.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Point)
-        # AutoScaleMode.Dpi reads the fossilised startup DeviceDpi under the PS
-        # host, so an ad-hoc dialog opened after a live DPI change renders at the
-        # startup scale (e.g. immense at 100 % if the app started at 150 %). Scale
-        # it manually instead (see Scale-AboutDialog below the ShowDialog).
         $aboutForm.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
         $aboutForm.ClientSize = New-Object System.Drawing.Size(380, 310)
         $headerPanel = gen $aboutForm "Panel" 0 0 380 90 "BackColor=$hdrBg"
         $headerIcon = gen $headerPanel "PictureBox" 20 13 64 64 "SizeMode=Normal"
         $headerIcon.Tag = $iconImage
-        $headerIcon.Add_Paint({
-            param($s, $e)
-            try {
-                $g = $e.Graphics
-                $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-                $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-                $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
-                $g.DrawImage($s.Tag, 0, 0, $s.Width, $s.Height)
-            }
-            catch {}
-        })
+        $headerIcon.Add_Paint($script:ImagePaintHandler)
         gen $headerPanel "Label" "$($script:AppName)" 94 12 0 0 "Font=Arial, 18, Bold" 'AutoSize=$true' "ForeColor=$fgCol" | Out-Null
         gen $headerPanel "Label" "v$($script:Version)" 94 48 0 0 "Font=Arial, 10" 'AutoSize=$true' "ForeColor=$subFg" | Out-Null
-        $btnShowLogs = gen $headerPanel "Button" "Show logs" 160 56 75 26 "FlatStyle=Flat" "Font=Arial, 8" "AutoSize=$false" "BackColor=$bgCol" "ForeColor=$fgCol" 'TabStop=$false'
-        $btnShowLogs.FlatAppearance.BorderColor = if ($isDk) { [System.Drawing.Color]::FromArgb(80,80,80) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
-        $btnShowLogs.Add_Click({ [System.Diagnostics.Process]::Start("explorer.exe", "`"$($script:LogDir)`"") })
-        # Pin Start Menu button
-        $btnPinStart = gen $headerPanel "Button" "" 240 56 130 26 "FlatStyle=Flat" "Font=Arial, 8"  "AutoSize=$false" "BackColor=$bgCol" "ForeColor=$fgCol" 'TabStop=$false'
-        $btnPinStart.FlatAppearance.BorderColor = if ($isDk) { [System.Drawing.Color]::FromArgb(80,80,80) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
+        $btnShowLogs = gen $headerPanel "Button" "Show logs" 160 56 75 26 "FlatStyle=Flat" "Font=Arial, 8" "AutoSize=$false" "BackColor=$bgCol" "ForeColor=$fgCol" "BorderColor=$edge" 'TabStop=$false'
+        $btnShowLogs.Add_Click({ [void][System.Diagnostics.Process]::Start("explorer.exe", "`"$($script:LogDir)`"") })
+        # Keep in Start Menu button
+        $btnPinStart = gen $headerPanel "Button" "" 240 56 130 26 "FlatStyle=Flat" "Font=Arial, 8"  "AutoSize=$false" "BackColor=$bgCol" "ForeColor=$fgCol" "BorderColor=$edge" 'TabStop=$false'
         $btnPinStart.Text = if ($script:UserPinnedStartMenu) { [char]0x2714 + " Start Menu" } else { "Keep in Start Menu" }
-        $btnPinStart.Tag  = $script:UserPinnedStartMenu
         $btnPinStart.Add_Click({
-            $lnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
-            if ($this.Tag) {
-                try {
-                    if ([IO.File]::Exists($lnk)) { [IO.File]::Delete($lnk) }
-                    $script:UserPinnedStartMenu = $false; $this.Tag = $false; $this.Text = "Keep in Start Menu"
-                    [ShortcutHelper]::CreateWithEmbeddedIcon(
-                        $lnk, $batFile, "", $script:AppIcoBytes, $script:AppId,
-                        "$($script:AppName) v$($script:Version)")
-                    Write-AdsIcon -FilePath $lnk -IcoBytes $script:AppIcoBytes
-                    Write-Log "User unpinned Start Menu shortcut"
-                } catch { Write-Log "Failed to revert shortcut : $_" -Level Warning }
-            } else {
-                try {
-                    [ShortcutHelper]::CreateWithEmbeddedIcon(
-                        $lnk, $batFile, "", $script:AppIcoBytes, $script:AppId,
-                        "$($script:AppName) v$($script:Version) [UserPinned]")
-                    Write-AdsIcon -FilePath $lnk -IcoBytes $script:AppIcoBytes
-                    $script:UserPinnedStartMenu = $true; $this.Tag = $true; $this.Text = [char]0x2714 + " Start Menu"
-                    Write-Log "User pinned Start Menu shortcut"
-                } catch { Write-Log "Failed to create shortcut : $_" -Level Warning }
-            }
+            Save-StartMenuShortcut (-not $script:UserPinnedStartMenu)
+            $this.Text = if ($script:UserPinnedStartMenu) { [char]0x2714 + " Start Menu" } else { "Keep in Start Menu" }
         })
-        $lblMadeBy = gen $aboutForm "Label" "Made by Léo Gillet - Freenitial" 20 108 0 0 "Font=Arial, 10" "AutoSize=$true" "ForeColor=$fgCol"
+        $lblMadeBy = gen $aboutForm "Label" "Made by L$([char]0xE9)o Gillet - Freenitial" 20 108 0 0 "Font=Arial, 10" "AutoSize=$true" "ForeColor=$fgCol"
         $linkGitHub = gen $aboutForm "LinkLabel" "(GitHub)" ($lblMadeBy.Location.X + $lblMadeBy.PreferredWidth + 2) 108 0 0 "Font=Arial, 10" "AutoSize=$true"
-        $linkGitHub.LinkColor        = if ($isDk) { [System.Drawing.Color]::FromArgb(100,180,255) } else { [System.Drawing.Color]::FromArgb(0,102,204) }
-        $linkGitHub.ActiveLinkColor  = if ($isDk) { [System.Drawing.Color]::FromArgb(140,200,255) } else { [System.Drawing.Color]::FromArgb(0,80,180) }
+        $linkGitHub.LinkColor        = Get-ModeColor 100,180,255 0,102,204
+        $linkGitHub.ActiveLinkColor  = Get-ModeColor 140,200,255 0,80,180
         $linkGitHub.VisitedLinkColor = $linkGitHub.LinkColor
         $linkGitHub.Add_LinkClicked({ Start-Process "https://github.com/Freenitial" })
         gen $aboutForm "Label" "Embeds icons directly into .lnk files via NTFS ADS." 20 131 0 0 "Font=Arial, 9" "AutoSize=$true" "ForeColor=$subFg" | Out-Null
         gen $aboutForm "Panel" "" 20 160 340 2 "BorderStyle=FixedSingle" | Out-Null
         gen $aboutForm "Label" "Changelog :" 20 174 0 0 "Font=Arial, 10, Bold" "AutoSize=$true" "ForeColor=$fgCol" | Out-Null
         $aboutFormText = @"
+$([char]0x2022)  v1.5 : Notepad, Calculator and Store apps pinned
+          as the app they open
+          Pin follows the fields, settings kept
+          Web addresses open whole from their pin
+          Sharper icons, many fixes
+
 $([char]0x2022)  v1.4 : Pins of .cpl, scripts, documents and
           folders kept when updated
           .cpl targets bring their own icon
@@ -5502,84 +4437,11 @@ $([char]0x2022)  v1.0 : Initial release
         $changelogPanel = gen $aboutForm "Panel" "" 20 195 ($aboutForm.ClientSize.Width - 40) ($aboutForm.ClientSize.Height - 210) "AutoScroll=$true" "BackColor=$bgCol"
         $changelogLabel = gen $changelogPanel "Label" $aboutFormText 5 0 0 0 "Font=Consolas, 8" "AutoSize=$true" "ForeColor=$fgCol"
         $changelogLabel.MaximumSize = New-Object System.Drawing.Size(($changelogPanel.Width - 25), 0)
-        # Manual DPI correction : bounds by the live scale (absolute, built at the
-        # 96-dpi baseline), fonts by live/startup (compensates the dialog's frozen
-        # device context). At startup-dpi both factors resolve to no-ops.
-        $aboutSizeF = [float]$script:DPI_Factor
-        $aboutStartup = [float]$script:StartupDpiFactor; if ($aboutStartup -le 0) { $aboutStartup = $aboutSizeF }
-        $aboutFontF = if ($aboutStartup -gt 0) { $aboutSizeF / $aboutStartup } else { 1.0 }
-        if (([Math]::Abs($aboutSizeF - 1.0) -ge 0.01) -or ([Math]::Abs($aboutFontF - 1.0) -ge 0.01)) {
-            $aboutStack = New-Object System.Collections.Stack
-            $aboutStack.Push($aboutForm)
-            while ($aboutStack.Count -gt 0) {
-                $ac = $aboutStack.Pop()
-                foreach ($ach in $ac.Controls) { $aboutStack.Push($ach) }
-                if ($ac -eq $aboutForm) { continue }
-                try {
-                    if ($ac.Dock -eq [System.Windows.Forms.DockStyle]::None) {
-                        if (-not $ac.AutoSize) { $ac.Size = New-Object System.Drawing.Size([int]($ac.Width * $aboutSizeF), [int]($ac.Height * $aboutSizeF)) }
-                        $ac.Location = New-Object System.Drawing.Point([int]($ac.Location.X * $aboutSizeF), [int]($ac.Location.Y * $aboutSizeF))
-                    } elseif ($ac.Dock -eq [System.Windows.Forms.DockStyle]::Top -or $ac.Dock -eq [System.Windows.Forms.DockStyle]::Bottom) {
-                        $ac.Height = [int]($ac.Height * $aboutSizeF)
-                    }
-                    $acText = ($ac -is [System.Windows.Forms.Label]) -or ($ac -is [System.Windows.Forms.Button]) -or ($ac -is [System.Windows.Forms.LinkLabel]) -or ($ac -is [System.Windows.Forms.TextBox]) -or ($ac -is [System.Windows.Forms.CheckBox])
-                    if ($acText -and $null -ne $ac.Font) { $ac.Font = New-Object System.Drawing.Font($ac.Font.FontFamily, ($ac.Font.Size * $aboutFontF), $ac.Font.Style) }
-                    try { $mx = $ac.MaximumSize; if ($mx.Width -gt 0 -or $mx.Height -gt 0) { $ac.MaximumSize = New-Object System.Drawing.Size([int]($mx.Width * $aboutSizeF), [int]($mx.Height * $aboutSizeF)) } } catch {}
-                } catch {}
-            }
-            $aboutForm.ClientSize = New-Object System.Drawing.Size([int]($aboutForm.ClientSize.Width * $aboutSizeF), [int]($aboutForm.ClientSize.Height * $aboutSizeF))
-        }
         $aboutForm.ResumeLayout($true)
-        # Live DPI change while the About dialog is open : its device context is
-        # frozen at the scale it was built with, so rescale bounds AND fonts by the
-        # incremental ratio (and the ClientSize, since this form does not apply the
-        # OS-suggested rect). The applied scale is kept in a by-ref hashtable.
-        $aboutState = @{ Scale = [float]$script:DPI_Factor }
-        $aboutForm.add_DpiScaleChanged({
-            param($newScale)
-            $old = [float]$aboutState.Scale; if ($old -le 0) { $old = 1.0 }
-            $r = [float]$newScale / $old
-            if ([Math]::Abs($r - 1.0) -lt 0.001) { return }
-            $aboutState.Scale = [float]$newScale
-            $aboutForm.SuspendLayout()
-            try {
-                $rs = New-Object System.Collections.Stack
-                $rs.Push($aboutForm)
-                while ($rs.Count -gt 0) {
-                    $ac = $rs.Pop()
-                    foreach ($ach in $ac.Controls) { $rs.Push($ach) }
-                    if ($ac -eq $aboutForm) { continue }
-                    try {
-                        if ($ac.Dock -eq [System.Windows.Forms.DockStyle]::None) {
-                            if (-not $ac.AutoSize) { $ac.Size = New-Object System.Drawing.Size([int]($ac.Width * $r), [int]($ac.Height * $r)) }
-                            $ac.Location = New-Object System.Drawing.Point([int]($ac.Location.X * $r), [int]($ac.Location.Y * $r))
-                        } elseif ($ac.Dock -eq [System.Windows.Forms.DockStyle]::Top -or $ac.Dock -eq [System.Windows.Forms.DockStyle]::Bottom) {
-                            $ac.Height = [int]($ac.Height * $r)
-                        }
-                        $acText = ($ac -is [System.Windows.Forms.Label]) -or ($ac -is [System.Windows.Forms.Button]) -or ($ac -is [System.Windows.Forms.LinkLabel]) -or ($ac -is [System.Windows.Forms.TextBox]) -or ($ac -is [System.Windows.Forms.CheckBox])
-                        if ($acText -and $null -ne $ac.Font) { $ac.Font = New-Object System.Drawing.Font($ac.Font.FontFamily, ($ac.Font.Size * $r), $ac.Font.Style) }
-                        try { $mx = $ac.MaximumSize; if ($mx.Width -gt 0 -or $mx.Height -gt 0) { $ac.MaximumSize = New-Object System.Drawing.Size([int]($mx.Width * $r), [int]($mx.Height * $r)) } } catch {}
-                    } catch {}
-                }
-                $aboutForm.ClientSize = New-Object System.Drawing.Size([int]($aboutForm.ClientSize.Width * $r), [int]($aboutForm.ClientSize.Height * $r))
-            } finally {
-                $aboutForm.ResumeLayout($true)
-            }
-            $aboutForm.Invalidate($true)
-        }.GetNewClosure())
-        $aboutForm.Add_Shown({
-            param($sender, $e)
-            Set-DarkScrollbars -Root $sender -Dark $isDk
-        })
-        $aboutForm.ShowDialog($form) | Out-Null
+        $aboutForm.Add_Shown({ Set-DarkScrollbars -Root $this -Dark $script:IsDarkMode })
+        Show-ScaledDialog $aboutForm
     }
-    catch {
-        Write-Log "About dialog error : $($_.Exception.Message)" -Level Error
-    }
-    finally {
-        if ($null -ne $headerIcon) { $headerIcon.Tag = $null }
-        if ($null -ne $aboutForm)  { try { $aboutForm.Dispose() } catch {} }
-    }
+    catch { Write-Log "About dialog error : $($_.Exception.Message)" -Level Error }
 })
 
 $titleBar.Add_Resize({ $btnAbout.Location = New-Object System.Drawing.Point(([int](($titleBar.Width - $btnAbout.Width) / 2)), 0) })
@@ -5588,7 +4450,7 @@ $btnAbout.BringToFront()
 
 $form.Controls.Add($titleBar)
 
-#region ── LEFT PANEL : ICON SOURCE ─
+#region -- LEFT PANEL : ICON SOURCE -
 
 Update-LoadingPopup 70 "Loading..."
 
@@ -5610,10 +4472,7 @@ $btnIconPreview.Add_Paint({
     param($s, $e)
     try {
         $g = $e.Graphics
-        $g.InterpolationMode  = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $g.SmoothingMode      = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-        $g.PixelOffsetMode    = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        Set-HighQuality $g
         # Draw centered preview image from Tag
         $previewBmp = $script:CurrentPreviewBitmap
         if ($null -ne $previewBmp) {
@@ -5643,9 +4502,8 @@ $btnIconPreview.Add_Paint({
             $triSize = 6
             $triX = $s.Width - $triSize * 2 - 4
             $triY = $s.Height - $triSize - 4
-            $triColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(180,180,180) } else { [System.Drawing.Color]::FromArgb(80,80,80) }
-            $brush = New-Object System.Drawing.SolidBrush($triColor)
-            $points = @(
+            $brush = New-Object System.Drawing.SolidBrush((Get-ModeColor 180,180,180 80,80,80))
+            $points = [System.Drawing.Point[]]@(
                 (New-Object System.Drawing.Point($triX, $triY)),
                 (New-Object System.Drawing.Point(($triX + $triSize * 2), $triY)),
                 (New-Object System.Drawing.Point(($triX + $triSize), ($triY + $triSize)))
@@ -5696,7 +4554,7 @@ $labelStandardInfo = gen $panelIconMethod "Label" "Shortcut points to an existin
 # Base64 textbox
 $base64Top = 176
 $base64Height = $dr.Y + $dr.Height - $base64Top - $script:GroupPadding
-$TextboxIcon_Base64 = gen $groupIcon "TextBox" $xLeft $base64Top $innerWidth $base64Height "Multiline=$true" "ScrollBars=Both" "WordWrap=$false" "Font=Consolas, 8" "Anchor=Top,Left,Bottom,Right" "Visible=$false" "MaxLength=0"
+$TextboxIcon_Base64 = gen $groupIcon "TwoBarTextBox" $xLeft $base64Top $innerWidth $base64Height "Multiline=$true" "ScrollBars=Both" "WordWrap=$false" "Font=Consolas, 8" "Anchor=Top,Left,Bottom,Right" "Visible=$false" "MaxLength=0"
 $TextboxIcon_Base64.Add_GotFocus({ $this.SelectAll() })
 $TextboxIcon_Base64.Add_Click({ $this.SelectAll() })
 
@@ -5760,120 +4618,59 @@ $btnPin.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 
 $form.Controls.Add($panelRight)
 
-#region ── SET-THEME FUNCTION ─
+#region -- SET-THEME FUNCTION -
 
 Update-LoadingPopup 80 "Loading..."
 
 function Set-Theme {
     param([bool]$IsDark)
     $script:IsDarkMode = $IsDark
-    if ($IsDark) {
-        $theme = @{
-            Back        = [System.Drawing.Color]::FromArgb(45,45,48)
-            Fore        = [System.Drawing.Color]::White
-            ForeDim     = [System.Drawing.Color]::FromArgb(160,160,160)
-            ControlBack = [System.Drawing.Color]::FromArgb(55,55,55)
-            HintFore    = [System.Drawing.Color]::FromArgb(125,125,125)
-            Border      = [System.Drawing.Color]::FromArgb(80,80,80)
-            GroupBoxBorder = [System.Drawing.Color]::FromArgb(50,90,120)
-            BtnBack     = [System.Drawing.Color]::FromArgb(60,60,60)
-            TitleBar    = [System.Drawing.Color]::FromArgb(32,32,32)
-            TitleBtnHov = [System.Drawing.Color]::FromArgb(55,55,55)
-            AboutNormal = [System.Drawing.Color]::FromArgb(50,50,50)
-            AboutHover  = [System.Drawing.Color]::FromArgb(65,65,65)
-            PreviewBack = [System.Drawing.Color]::FromArgb(25,25,25)
-            Accent      = [System.Drawing.Color]::FromArgb(0,120,212)
-            AccentFore  = [System.Drawing.Color]::White
-        }
-    } else {
-        $theme = @{
-            Back        = [System.Drawing.Color]::FromArgb(243,243,243)
-            Fore        = [System.Drawing.Color]::FromArgb(30,30,30)
-            ForeDim     = [System.Drawing.Color]::FromArgb(100,100,100)
-            ControlBack = [System.Drawing.Color]::White
-            HintFore    = [System.Drawing.Color]::FromArgb(150,150,150)
-            Border      = [System.Drawing.Color]::FromArgb(200,200,200)
-            GroupBoxBorder = [System.Drawing.SystemColors]::ControlDark
-            BtnBack     = [System.Drawing.Color]::FromArgb(240,240,240)
-            TitleBar    = [System.Drawing.Color]::FromArgb(240,240,240)
-            TitleBtnHov = [System.Drawing.Color]::FromArgb(218,218,218)
-            AboutNormal = [System.Drawing.Color]::FromArgb(228,228,228)
-            AboutHover  = [System.Drawing.Color]::FromArgb(210,210,210)
-            PreviewBack = [System.Drawing.Color]::FromArgb(230,230,230)
-            Accent      = [System.Drawing.Color]::FromArgb(0,120,212)
-            AccentFore  = [System.Drawing.Color]::White
-        }
-    }
-    $script:AboutNormalColor = $theme.AboutNormal
-    $script:AboutHoverColor  = $theme.AboutHover
+    $back     = Get-ModeColor 45,45,48 243,243,243
+    $fore     = Get-ModeColor 255,255,255 30,30,30
+    $dim      = Get-ModeColor 160,160,160 100,100,100
+    $border   = Get-ModeColor 80,80,80 200,200,200
+    $field    = Get-ModeColor 55,55,55 255,255,255
+    $button   = Get-ModeColor 60,60,60 240,240,240
+    $titleBack  = Get-ModeColor 32,32,32 240,240,240
+    $titleHover = Get-ModeColor 55,55,55 218,218,218
+    $script:AboutNormalColor = Get-ModeColor 50,50,50 228,228,228
+    $script:AboutHoverColor  = Get-ModeColor 65,65,65 210,210,210
     # GroupBox border pen (disposed and recreated on theme switch)
-    if ($null -ne $script:GroupBoxBorderPen) { $script:GroupBoxBorderPen.Dispose() }
-    $script:GroupBoxBorderPen = New-Object System.Drawing.Pen($theme.GroupBoxBorder)
+    $script:GroupBoxBorderPen.Dispose()
+    $script:GroupBoxBorderPen = New-Object System.Drawing.Pen($(if ($IsDark) { [System.Drawing.Color]::FromArgb(50,90,120) } else { [System.Drawing.SystemColors]::ControlDark }))
     $form.SuspendLayout()
-    # Form
-    $form.BackColor = $theme.Back
-    $form.ForeColor = $theme.Fore
+    $form.BackColor = $back
+    $form.ForeColor = $fore
     # Title bar
-    foreach ($c in @($titleBar, $titleLabel, $iconBox, $chkConsole, $chkDarkMode)) {
-        $c.BackColor = $theme.TitleBar; $c.ForeColor = $theme.Fore
-    }
+    foreach ($control in @($titleBar, $titleLabel, $iconBox, $chkConsole, $chkDarkMode)) { $control.BackColor = $titleBack; $control.ForeColor = $fore }
     foreach ($btn in @($btnMinimize, $btnClose, $btnReset)) {
-        $btn.NormalBack = $theme.TitleBar; $btn.NormalFore = $theme.Fore
-        $btn.HoverBack  = $theme.TitleBtnHov
-        $btn.BackColor  = $theme.TitleBar; $btn.ForeColor  = $theme.Fore
+        $btn.NormalBack = $titleBack; $btn.NormalFore = $fore; $btn.HoverBack = $titleHover
+        $btn.BackColor  = $titleBack; $btn.ForeColor  = $fore
     }
-    $btnAbout.BackColor = $theme.AboutNormal
-    $btnAbout.Invalidate()
+    $btnAbout.BackColor = $script:AboutNormalColor
     # Panels and group boxes
-    foreach ($p in @($panelLeft, $panelRight, $panelIconMethod)) { $p.BackColor = $theme.Back }
-    foreach ($g in @($groupIcon, $groupShortcut)) { $g.BackColor = $theme.Back; $g.ForeColor = $theme.Fore }
-    # Picture Box Preview button
-    $btnIconPreview.BackColor = $theme.PreviewBack
-    $btnIconPreview.FlatAppearance.BorderColor = $theme.Border
+    foreach ($control in @($panelLeft, $panelRight, $panelIconMethod, $groupIcon, $groupShortcut)) { $control.BackColor = $back }
+    foreach ($control in @($groupIcon, $groupShortcut, $labelIconSource, $labelIconMethod,
+                           $radioIcon_TargetDefault, $radioIcon_Base64, $radioIcon_AnyFile, $radioEmbedIcon, $radioStandardIcon)) { $control.ForeColor = $fore }
+    $btnIconPreview.BackColor = Get-ModeColor 25,25,25 230,230,230
+    $btnIconPreview.FlatAppearance.BorderColor = $border
     Update-IconPreview
     # Labels
-    foreach ($lbl in @($labelPreviewIconInfo, $labelTarget, $labelArgs, $labelArgsLen,
-                       $labelLnkPath, $labelArgsHelp, $labelTargetLen, $labelDropHint,
-                       $labelLnkInfo, $labelExplorerWarn, $labelWorkDir,
-                       $labelEmbedInfo, $labelStandardInfo, $labelTargetDefaultInfo,
-                       $labelDescription, $labelAumid, $labelAumidHelp)) {
-        $lbl.ForeColor = $theme.ForeDim
-    }
-    # Refresh shell target mode colors
-    if ($script:IsShellTarget -or $script:IsUrlTarget) {
-        $dimColor = if ($IsDark) { [System.Drawing.Color]::FromArgb(80,80,80) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
-        $labelArgs.ForeColor        = $dimColor
-        $labelWorkDir.ForeColor     = $dimColor
-        $labelDescription.ForeColor = $dimColor
-        $labelAumid.ForeColor       = $dimColor
-        $labelAumidHelp.ForeColor   = $dimColor
-    }
-    # Bold section headers
-    foreach ($lbl in @($labelIconSource, $labelIconMethod)) {
-        $lbl.ForeColor = $theme.Fore
-    }
-    # TextBoxes
-    foreach ($tb in @($TextboxIcon_Base64, $iconPathTextbox, $textTarget, $textArgs, $textLnkPath, $textWorkDir, $textDescription, $textAumid)) {
-        $tb.BackColor   = $theme.ControlBack
-        $tb.ForeColor   = $theme.Fore
-        $tb.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-    }
+    foreach ($label in @($labelPreviewIconInfo, $labelTarget, $labelArgsLen, $labelLnkPath, $labelArgsHelp, $labelTargetLen, $labelDropHint,
+                         $labelLnkInfo, $labelExplorerWarn, $labelEmbedInfo, $labelStandardInfo, $labelTargetDefaultInfo)) { $label.ForeColor = $dim }
+    Update-FieldLabels
+    foreach ($box in @($TextboxIcon_Base64, $iconPathTextbox, $textTarget, $textArgs, $textLnkPath, $textWorkDir, $textDescription, $textAumid)) { $box.BackColor = $field; $box.ForeColor = $fore }
     # Hint lighter than the dim labels, still readable on the field
-    $textAumid.HintColor = $theme.HintFore
-    # Radio buttons
-    foreach ($rb in @($radioIcon_TargetDefault, $radioIcon_Base64, $radioIcon_AnyFile, $radioEmbedIcon, $radioStandardIcon)) { $rb.ForeColor = $theme.Fore }
-    # Standard buttons
-    foreach ($btn in @($btnBrowseIcon, $btnBrowseTarget, $btnBrowseLnk, $btnBrowseWorkDir, $btnControlPanel, $btnPin)) {
-        $btn.BackColor = $theme.BtnBack; $btn.ForeColor = $theme.Fore
+    $textAumid.HintColor = Get-ModeColor 125,125,125 150,150,150
+    # Buttons (Update-CreateButtonState gives the Create button its colours)
+    foreach ($btn in @($btnBrowseIcon, $btnBrowseTarget, $btnBrowseLnk, $btnBrowseWorkDir, $btnControlPanel, $btnPin, $btnCreate)) {
+        $btn.BackColor = $button; $btn.ForeColor = $fore
         $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-        $btn.FlatAppearance.BorderColor = $theme.Border
+        $btn.FlatAppearance.BorderColor = $border
         $btn.FlatAppearance.BorderSize = 1
     }
-    # Create button (style only, colors handled by Update-CreateButtonState)
-    $btnCreate.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnCreate.FlatAppearance.BorderColor = $theme.Accent
-    $btnCreate.FlatAppearance.BorderSize = 1
-    # Refresh argument length color + button state
+    $btnCreate.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(0,120,212)
+    Update-TargetLength
     Update-ArgsLength
     Update-CreateButtonState
     # Dark scrollbars
@@ -5888,7 +4685,7 @@ function Set-Theme {
 
 $chkDarkMode.Add_CheckedChanged({ Set-Theme $chkDarkMode.Checked })
 
-#region ── EVENT HANDLERS ─
+#region -- EVENT HANDLERS -
 
 Update-LoadingPopup 85 "Loading..."
 
@@ -6015,277 +4812,167 @@ $btnBrowseIcon.Add_Click({
     $ofd.Dispose()
 })
 
-# Browse for target
-# Control Panel picker : lists installed .cpl / .msc applets (icon + file name +
-# metadata description) with a live search box. Apply behaves exactly like
-# dropping the selected file on the Target zone (Invoke-ZoneDrop ... 'target').
-# All state is $script:-scope + plain event handlers, because GetNewClosure
-# handlers can't reach script-scope functions under this host's launch model.
+# -- Control Panel picker --
+# Lists the .cpl and .msc files of Windows (icon, name, description) with a search box. Apply does what
+# dropping the file on the target does. Its state is in $script: variables, which the handlers see
+# (those made with GetNewClosure cannot reach the script's functions under this host's launch model).
 function Get-ControlPanelItems {
-    $result = New-Object System.Collections.Generic.List[object]
-    $sys = [IO.Path]::Combine($env:SystemRoot, "System32")
-    foreach ($pat in @("*.cpl", "*.msc")) {
-        $files = @(); try { $files = [IO.Directory]::GetFiles($sys, $pat) } catch {}
-        foreach ($fp in $files) {
-            $desc = ""
-            try { $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($fp); if ($vi -and $vi.FileDescription) { $desc = ([string]$vi.FileDescription).Trim() } } catch {}
-            [void]$result.Add((New-Object PSObject -Property @{ Path = $fp; Name = [IO.Path]::GetFileName($fp); Description = $desc; ImgIdx = -1 }))
+    $items = New-Object System.Collections.ArrayList
+    foreach ($pattern in @("*.cpl", "*.msc")) {
+        foreach ($path in [IO.Directory]::GetFiles([Environment]::SystemDirectory, $pattern)) {
+            $description = ''; $icon = $null
+            try { $description = ([string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileDescription).Trim() } catch {}
+            try { $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($path); $icon = $ico.ToBitmap(); $ico.Dispose() } catch {}
+            [void]$items.Add((New-Object PSObject -Property @{ Path = $path; Name = [IO.Path]::GetFileName($path); Description = $description; Icon = $icon }))
         }
     }
-    return @($result | Sort-Object Name)
+    return @($items | Sort-Object Name)
 }
-function Update-CpList([string]$filter) {
-    if ($null -eq $script:CpLv) { return }
-    $f = ([string]$filter).Trim().ToLower()
-    $script:CpLv.BeginUpdate()
-    $script:CpLv.Items.Clear()
-    foreach ($it in $script:CpItems) {
-        if ($f -ne "" -and -not ($it.Name.ToLower().Contains($f) -or $it.Description.ToLower().Contains($f))) { continue }
-        $lvi = New-Object System.Windows.Forms.ListViewItem($it.Name)
-        if ($it.ImgIdx -ge 0) { $lvi.ImageIndex = $it.ImgIdx }
-        [void]$lvi.SubItems.Add($it.Description)
-        $lvi.Tag = $it.Path
-        [void]$script:CpLv.Items.Add($lvi)
+function Update-CpList {
+    param([string]$Filter)
+    $Filter = $Filter.Trim()
+    $script:CpList.BeginUpdate()
+    $script:CpList.Items.Clear()
+    for ($i = 0; $i -lt $script:CpItems.Count; $i++) {
+        $item = $script:CpItems[$i]
+        if ($item.Name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $item.Description.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        $row = New-Object System.Windows.Forms.ListViewItem($item.Name)
+        $row.Tag = $i
+        [void]$row.SubItems.Add($item.Description)
+        [void]$script:CpList.Items.Add($row)
     }
-    $script:CpLv.EndUpdate()
+    $script:CpList.EndUpdate()
 }
 function Invoke-CpApply {
-    if ($null -eq $script:CpLv -or $script:CpLv.SelectedItems.Count -eq 0) { return }
-    $path = [string]$script:CpLv.SelectedItems[0].Tag
-    $script:CpDlg.Close()
+    if ($script:CpList.SelectedItems.Count -eq 0) { return }
+    $path = $script:CpItems[$script:CpList.SelectedItems[0].Tag].Path
+    $script:OpenDialog.Form.Close()
     Invoke-ZoneDrop $path 'target'
 }
-function Scale-ModalTree($modal, $sizeF, $fontF) {
-    $doF = ([Math]::Abs([float]$fontF - 1.0) -ge 0.001)
-    $doS = ([Math]::Abs([float]$sizeF - 1.0) -ge 0.001)
-    $rs = New-Object System.Collections.Stack; $rs.Push($modal)
-    while ($rs.Count -gt 0) {
-        $ac = $rs.Pop(); foreach ($ach in $ac.Controls) { $rs.Push($ach) }
-        if ($ac -eq $modal) { continue }
-        try {
-            if ($doS -and $ac.Dock -eq [System.Windows.Forms.DockStyle]::None) {
-                if (-not $ac.AutoSize) { $ac.Size = New-Object System.Drawing.Size([int]($ac.Width * $sizeF), [int]($ac.Height * $sizeF)) }
-                $ac.Location = New-Object System.Drawing.Point([int]($ac.Location.X * $sizeF), [int]($ac.Location.Y * $sizeF))
-            }
-            $t = ($ac -is [System.Windows.Forms.Label]) -or ($ac -is [System.Windows.Forms.Button]) -or ($ac -is [System.Windows.Forms.TextBox]) -or ($ac -is [System.Windows.Forms.CheckBox]) -or ($ac -is [System.Windows.Forms.ListView])
-            if ($doF -and $t -and $null -ne $ac.Font) { $ac.Font = New-Object System.Drawing.Font($ac.Font.FontFamily, ($ac.Font.Size * $fontF), $ac.Font.Style) }
-        } catch {}
-    }
-}
-# Position search / list / buttons from the CURRENT client size (buttons pinned
-# to the bottom) so a live DPI change can't push them past the modal edge.
-function Layout-CpModal {
-    if ($null -eq $script:CpDlg) { return }
-    $sc = [float]$script:CpScale; if ($sc -le 0) { $sc = 1.0 }
-    $cw = $script:CpDlg.ClientSize.Width; $ch = $script:CpDlg.ClientSize.Height
-    $m = [int](12 * $sc); $gap = [int](8 * $sc)
-    $script:CpSearch.Location = New-Object System.Drawing.Point($m, $m)
-    $script:CpSearch.Width = $cw - 2 * $m
-    $by = $ch - $m - $script:CpBtnApply.Height
-    $script:CpBtnClose.Location = New-Object System.Drawing.Point($m, $by)
-    $script:CpBtnApply.Location = New-Object System.Drawing.Point(($cw - $m - $script:CpBtnApply.Width), $by)
-    $lvTop = $m + $script:CpSearch.Height + $gap
-    $script:CpLv.Location = New-Object System.Drawing.Point($m, $lvTop)
-    $script:CpLv.Size = New-Object System.Drawing.Size(($cw - 2 * $m), [Math]::Max(40, ($by - $lvTop - $gap)))
+# The search box and the list as wide as the window, the buttons at its bottom
+function Set-CpLayout {
+    $scale  = $script:OpenDialog.Scale
+    $width  = $script:OpenDialog.Form.ClientSize.Width
+    $margin = [int](12 * $scale); $gap = [int](8 * $scale)
+    $bottom = $script:OpenDialog.Form.ClientSize.Height - $margin - $script:CpApply.Height
+    $script:CpSearch.SetBounds($margin, $margin, $width - 2 * $margin, $script:CpSearch.Height)
+    $script:CpClose.Location = New-Object System.Drawing.Point($margin, $bottom)
+    $script:CpApply.Location = New-Object System.Drawing.Point(($width - $margin - $script:CpApply.Width), $bottom)
+    $top = $margin + $script:CpSearch.Height + $gap
+    $script:CpList.SetBounds($margin, $top, $width - 2 * $margin, [Math]::Max(40, $bottom - $top - $gap))
 }
 function Show-ControlPanelPicker {
-    $isDk  = $script:IsDarkMode
-    $bgCol = if ($isDk) { [System.Drawing.Color]::FromArgb(45,45,48) }  else { [System.Drawing.Color]::FromArgb(243,243,243) }
-    $fgCol = if ($isDk) { [System.Drawing.Color]::White }                else { [System.Drawing.Color]::Black }
-    $ctlBg = if ($isDk) { [System.Drawing.Color]::FromArgb(30,30,30) }  else { [System.Drawing.Color]::White }
-    $btnBg = if ($isDk) { [System.Drawing.Color]::FromArgb(60,60,63) }  else { [System.Drawing.Color]::FromArgb(225,225,225) }
-    $brdC  = if ($isDk) { [System.Drawing.Color]::FromArgb(80,80,80) }  else { [System.Drawing.Color]::FromArgb(160,160,160) }
-    $script:CpHdrBg  = if ($isDk) { [System.Drawing.Color]::FromArgb(55,55,58) } else { [System.Drawing.Color]::FromArgb(230,230,230) }
-    $script:CpHdrFg  = $fgCol
-    $script:CpHdrSep = $brdC
-    # Row colours for the owner-drawn cells (plain handlers can only see $script:
-    # scope). Normal rows keep the list background so they look untouched ; only
-    # the selected row gets a fill. Text stays $fgCol on every state so it never
-    # flips to black. Muted blue (the project GroupBorder tone, not the bright
-    # accent) so a selected row reads as selected without a garish fill.
-    $script:CpItemBg = $ctlBg
-    $script:CpItemFg = $fgCol
-    $script:CpSelBg  = if ($isDk) { [System.Drawing.Color]::FromArgb(50,90,120) }  else { [System.Drawing.Color]::FromArgb(204,232,255) }
-
-    # The list and its icons are read at the first opening only (about 0.5 s), then reused
-    $form.UseWaitCursor = $true; [System.Windows.Forms.Application]::DoEvents()
-    try {
-        if ($null -eq $script:CpItemsCache) { $script:CpItemsCache = @(Get-ControlPanelItems) }
-        $script:CpItems = $script:CpItemsCache
-    } finally { $form.UseWaitCursor = $false }
-
+    # The files and their icons are read at the first opening only (about 0.5 s)
+    if ($null -eq $script:CpItems) {
+        Set-BusyCursor $true
+        try { $script:CpItems = @(Get-ControlPanelItems) } finally { Set-BusyCursor $false }
+    }
+    $fore   = Get-ModeColor 255,255,255 0,0,0
+    $field  = Get-ModeColor 30,30,30 255,255,255
+    $border = Get-ModeColor 80,80,80 160,160,160
+    $button = Get-ModeColor 60,60,63 225,225,225
     $dlg = New-Object CustomForm
+    $dlg.SuspendLayout()
     $dlg.Text = "Control Panel  -  pick a .cpl / .msc"
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.ShowInTaskbar = $false
     $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
     $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
-    $dlg.BackColor = $bgCol; $dlg.ForeColor = $fgCol
+    $dlg.BackColor = Get-ModeColor 45,45,48 243,243,243
+    $dlg.ForeColor = $fore
     $dlg.ClientSize = New-Object System.Drawing.Size(620, 440)
-    $dlg.SuspendLayout()
-    $script:CpDlg = $dlg
 
-    $search = New-Object System.Windows.Forms.TextBox
-    $search.Location = New-Object System.Drawing.Point(12, 12)
-    $search.Size = New-Object System.Drawing.Size(446, 24)
-    $search.BackColor = $ctlBg; $search.ForeColor = $fgCol; $search.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-    $dlg.Controls.Add($search); $script:CpSearch = $search
-
-    $lv = New-Object System.Windows.Forms.ListView
-    $lv.Location = New-Object System.Drawing.Point(12, 44)
-    $lv.Size = New-Object System.Drawing.Size(446, 340)
-    $lv.View = [System.Windows.Forms.View]::Details
-    $lv.FullRowSelect = $true; $lv.MultiSelect = $false; $lv.HideSelection = $false
-    $lv.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
-    $lv.BackColor = $ctlBg; $lv.ForeColor = $fgCol; $lv.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-    [void]$lv.Columns.Add("Name", 160)
-    [void]$lv.Columns.Add("Description", 272)
-    $dlg.Controls.Add($lv); $script:CpLv = $lv
-
-    $img = New-Object System.Windows.Forms.ImageList
-    $isz = [Math]::Max(16, [int](18 * $script:DPI_Factor))
-    $img.ImageSize = New-Object System.Drawing.Size($isz, $isz)
-    $img.ColorDepth = [System.Windows.Forms.ColorDepth]::Depth32Bit
-    $lv.SmallImageList = $img; $script:CpImg = $img
-    foreach ($it in $script:CpItems) {
-        if (-not $script:CpIconCache.ContainsKey($it.Path)) {
-            $bitmap = $null
-            try { $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($it.Path); if ($null -ne $ico) { $bitmap = $ico.ToBitmap(); $ico.Dispose() } } catch {}
-            $script:CpIconCache[$it.Path] = $bitmap
-        }
-        $it.ImgIdx = -1
-        # A copy goes to the list, which is disposed with the dialog; the cached bitmap stays
-        if ($null -ne $script:CpIconCache[$it.Path]) {
-            $img.Images.Add((New-Object System.Drawing.Bitmap($script:CpIconCache[$it.Path])))
-            $it.ImgIdx = $img.Images.Count - 1
-        }
+    # Set-CpLayout places the controls
+    $script:CpSearch = New-Object System.Windows.Forms.TextBox
+    $script:CpSearch.BackColor = $field; $script:CpSearch.ForeColor = $fore
+    $script:CpSearch.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $script:CpList = New-Object System.Windows.Forms.ListView
+    $script:CpList.View = [System.Windows.Forms.View]::Details
+    $script:CpList.FullRowSelect = $true; $script:CpList.MultiSelect = $false; $script:CpList.HideSelection = $false
+    $script:CpList.HeaderStyle = [System.Windows.Forms.ColumnHeaderStyle]::Nonclickable
+    $script:CpList.BackColor = $field; $script:CpList.ForeColor = $fore
+    $script:CpList.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    [void]$script:CpList.Columns.Add("Name", 160)
+    [void]$script:CpList.Columns.Add("Description", 272)
+    # The list has no images of its own : an empty image list sets the height of its rows
+    $iconSize = [Math]::Max(16, [int](18 * $script:DPI_Factor))
+    $rowHeight = New-Object System.Windows.Forms.ImageList
+    $rowHeight.ImageSize = New-Object System.Drawing.Size($iconSize, $iconSize)
+    $script:CpList.SmallImageList = $rowHeight
+    $script:CpClose = New-Object System.Windows.Forms.Button
+    $script:CpClose.Text = "Close"
+    $script:CpApply = New-Object System.Windows.Forms.Button
+    $script:CpApply.Text = "Apply"
+    foreach ($btn in @($script:CpClose, $script:CpApply)) {
+        $btn.Size = New-Object System.Drawing.Size(96, 28)
+        $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+        $btn.BackColor = $button; $btn.ForeColor = $fore; $btn.FlatAppearance.BorderColor = $border
     }
+    $dlg.Controls.AddRange(@($script:CpSearch, $script:CpList, $script:CpClose, $script:CpApply))
 
-    $btnClose = New-Object System.Windows.Forms.Button
-    $btnClose.Text = "Close"; $btnClose.Size = New-Object System.Drawing.Size(96, 28)
-    $btnClose.Location = New-Object System.Drawing.Point(12, 400)
-    $btnClose.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat; $btnClose.BackColor = $btnBg; $btnClose.ForeColor = $fgCol
-    $btnClose.FlatAppearance.BorderColor = $brdC
-    $dlg.Controls.Add($btnClose)
-
-    $btnApply = New-Object System.Windows.Forms.Button
-    $btnApply.Text = "Apply"; $btnApply.Size = New-Object System.Drawing.Size(96, 28)
-    $btnApply.Location = New-Object System.Drawing.Point(362, 400)
-    $btnApply.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat; $btnApply.BackColor = $btnBg; $btnApply.ForeColor = $fgCol
-    $btnApply.FlatAppearance.BorderColor = $brdC
-    $dlg.Controls.Add($btnApply)
-    $script:CpBtnClose = $btnClose; $script:CpBtnApply = $btnApply
-
-    # Owner-draw : the header follows the dark theme (native headers stay light),
-    # and each row paints its own background + icon + text so selected / hot rows
-    # keep white text instead of the theme's black. Flicker is handled by native
-    # LVS_EX_DOUBLEBUFFER, enabled once the handle exists (Add_Shown).
-    $lv.OwnerDraw = $true
-    $lv.Add_DrawColumnHeader({
+    # Drawn here : native headers stay light in dark mode, and the dark theme of Explorer writes the
+    # selected row in black
+    $script:CpList.OwnerDraw = $true
+    $script:CpTextFlags = [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis'
+    $script:CpList.Add_DrawColumnHeader({
         param($s, $e)
-        $e.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush($script:CpHdrBg)), $e.Bounds)
-        $tr = New-Object System.Drawing.Rectangle(($e.Bounds.X + 6), $e.Bounds.Y, ($e.Bounds.Width - 8), $e.Bounds.Height)
-        $flags = [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis
-        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.Header.Text, $s.Font, $tr, $script:CpHdrFg, $flags)
-        $pen = New-Object System.Drawing.Pen($script:CpHdrSep)
-        $e.Graphics.DrawLine($pen, ($e.Bounds.Right - 1), $e.Bounds.Y, ($e.Bounds.Right - 1), $e.Bounds.Bottom)
-        $e.Graphics.DrawLine($pen, $e.Bounds.X, ($e.Bounds.Bottom - 1), $e.Bounds.Right, ($e.Bounds.Bottom - 1))
-        $pen.Dispose()
+        $area = $e.Bounds
+        $brush = New-Object System.Drawing.SolidBrush((Get-ModeColor 55,55,58 230,230,230))
+        $pen   = New-Object System.Drawing.Pen((Get-ModeColor 80,80,80 160,160,160))
+        $e.Graphics.FillRectangle($brush, $area)
+        $e.Graphics.DrawLine($pen, ($area.Right - 1), $area.Y, ($area.Right - 1), $area.Bottom)
+        $e.Graphics.DrawLine($pen, $area.X, ($area.Bottom - 1), $area.Right, ($area.Bottom - 1))
+        $brush.Dispose(); $pen.Dispose()
+        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.Header.Text, $s.Font, (New-Object System.Drawing.Rectangle(($area.X + 6), $area.Y, ($area.Width - 8), $area.Height)), $s.ForeColor, $script:CpTextFlags)
     })
-    # Fully owner-draw the rows so the DarkMode_Explorer theme never repaints a
-    # selected row with black text : fill the background, then draw the icon +
-    # text ourselves, always in $script:CpItemFg (white in dark mode). Use
-    # $e.Item.Selected (authoritative) - the $e.State bitfield is unreliable for a
-    # Details-view owner-drawn ListView and reported Selected for EVERY row, which
-    # painted the whole list blue.
-    $lv.Add_DrawItem({
+    # Item.Selected, not State : a list drawn by its owner reports every row as selected in the latter
+    $script:CpList.Add_DrawItem({
         param($s, $e)
-        $bg = if ($e.Item.Selected) { $script:CpSelBg } else { $script:CpItemBg }
-        $br = New-Object System.Drawing.SolidBrush($bg)
-        $e.Graphics.FillRectangle($br, $e.Bounds)
-        $br.Dispose()
+        $brush = New-Object System.Drawing.SolidBrush($(if ($e.Item.Selected) { Get-ModeColor 50,90,120 204,232,255 } else { $s.BackColor }))
+        $e.Graphics.FillRectangle($brush, $e.Bounds)
+        $brush.Dispose()
     })
-    $lv.Add_DrawSubItem({
+    $script:CpList.Add_DrawSubItem({
         param($s, $e)
-        $tx = $e.Bounds.X + 6
+        $area = $e.Bounds
+        $left = $area.X + 6
         if ($e.ColumnIndex -eq 0) {
-            $il = $s.SmallImageList; $ii = $e.Item.ImageIndex
-            if ($null -ne $il -and $ii -ge 0 -and $ii -lt $il.Images.Count) {
-                $iw = $il.ImageSize.Width; $ih = $il.ImageSize.Height
-                $iy = $e.Bounds.Y + [int](($e.Bounds.Height - $ih) / 2)
-                $e.Graphics.DrawImage($il.Images[$ii], ($e.Bounds.X + 4), $iy, $iw, $ih)
-                $tx = $e.Bounds.X + 4 + $iw + 5
-            }
-            $txt = $e.Item.Text
-        } elseif ($null -ne $e.SubItem) {
-            $txt = $e.SubItem.Text
-        } else {
-            $txt = ""
+            $size = $s.SmallImageList.ImageSize.Width
+            $icon = $script:CpItems[$e.Item.Tag].Icon
+            if ($null -ne $icon) { $e.Graphics.DrawImage($icon, ($area.X + 4), ($area.Y + [int](($area.Height - $size) / 2)), $size, $size) }
+            $left = $area.X + $size + 9
         }
-        $tw = $e.Bounds.Right - $tx - 2; if ($tw -lt 0) { $tw = 0 }
-        $tr = New-Object System.Drawing.Rectangle($tx, $e.Bounds.Y, $tw, $e.Bounds.Height)
-        $flags = [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis
-        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $txt, $s.Font, $tr, $script:CpItemFg, $flags)
+        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $e.SubItem.Text, $s.Font, (New-Object System.Drawing.Rectangle($left, $area.Y, [Math]::Max(0, $area.Right - $left - 2), $area.Height)), $s.ForeColor, $script:CpTextFlags)
     })
 
-    $search.Add_TextChanged({ Update-CpList $this.Text })
-    $lv.Add_DoubleClick({ Invoke-CpApply })
-    $lv.Add_KeyDown({ param($s, $ev) if ($ev.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { Invoke-CpApply } })
-    $lv.Add_Resize({ if ($null -ne $script:CpLv -and $script:CpLv.Columns.Count -ge 2) { $w = $script:CpLv.ClientSize.Width; $c0 = [int]($w * 0.34); $script:CpLv.Columns[0].Width = $c0; $script:CpLv.Columns[1].Width = [Math]::Max(40, $w - $c0 - 4) } })
-    $btnApply.Add_Click({ Invoke-CpApply })
-    $btnClose.Add_Click({ $script:CpDlg.Close() })
-
-    Update-CpList ""
-    $dlg.ResumeLayout($true)
-
-    $cpSizeF = [float]$script:DPI_Factor
-    $cpStartup = [float]$script:StartupDpiFactor; if ($cpStartup -le 0) { $cpStartup = $cpSizeF }
-    $cpFontF = if ($cpStartup -gt 0) { $cpSizeF / $cpStartup } else { 1.0 }
-    if (([Math]::Abs($cpSizeF - 1.0) -ge 0.01) -or ([Math]::Abs($cpFontF - 1.0) -ge 0.01)) {
-        Scale-ModalTree $dlg $cpSizeF $cpFontF
-        $dlg.ClientSize = New-Object System.Drawing.Size([int]($dlg.ClientSize.Width * $cpSizeF), [int]($dlg.ClientSize.Height * $cpSizeF))
-    }
-    $script:CpScale = $cpSizeF
-    Layout-CpModal
-
-    $dlg.add_DpiScaleChanged({
-        param($newScale)
-        $old = [float]$script:CpScale; if ($old -le 0) { $old = 1.0 }
-        $r = [float]$newScale / $old
-        if ([Math]::Abs($r - 1.0) -lt 0.001) { return }
-        $script:CpScale = [float]$newScale
-        $script:CpDlg.SuspendLayout()
-        try {
-            Scale-ModalTree $script:CpDlg $r $r
-            $script:CpDlg.ClientSize = New-Object System.Drawing.Size([int]($script:CpDlg.ClientSize.Width * $r), [int]($script:CpDlg.ClientSize.Height * $r))
-            Layout-CpModal
-        } finally { $script:CpDlg.ResumeLayout($true) }
-        $script:CpDlg.Invalidate($true)
+    $script:CpSearch.Add_TextChanged({ Update-CpList $this.Text })
+    $script:CpList.Add_DoubleClick({ Invoke-CpApply })
+    $script:CpList.Add_KeyDown({ if ($_.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { Invoke-CpApply } })
+    $script:CpList.Add_Resize({
+        $width = $this.ClientSize.Width
+        $this.Columns[0].Width = [int]($width * 0.34)
+        $this.Columns[1].Width = [Math]::Max(40, $width - $this.Columns[0].Width)
     })
-
+    $script:CpApply.Add_Click({ Invoke-CpApply })
+    $script:CpClose.Add_Click({ $script:OpenDialog.Form.Close() })
     $dlg.Add_Shown({
-        try {
-            if ($script:IsDarkMode) {
-                [DarkMode]::SetAppMode($true)
-                [DarkMode]::ApplyControl($script:CpDlg.Handle, $true)
-                [DarkMode]::ApplyControl($script:CpLv.Handle, $true)
-            }
-            # Native double-buffering for the owner-drawn ListView (LVM_SETEXTENDED-
-            # LISTVIEWSTYLE=0x1036, LVS_EX_DOUBLEBUFFER=0x10000). The managed
-            # DoubleBuffered flag does not cover comctl32's own painting, so this
-            # is what actually stops the hover / scroll flicker.
-            [void][NativeMethods]::SendMessage($script:CpLv.Handle, 0x1036, 0x10000, 0x10000)
-        } catch {}
-        try { $script:CpSearch.Focus() } catch {}
+        if ($script:IsDarkMode) {
+            [DarkMode]::SetAppMode($true)
+            [DarkMode]::ApplyControl($this.Handle, $true)
+            [DarkMode]::ApplyControl($script:CpList.Handle, $true)
+        }
+        # LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_DOUBLEBUFFER : the list paints through its own buffer,
+        # without flicker (the DoubleBuffered property does not cover it)
+        [void][NativeMethods]::SendMessage($script:CpList.Handle, 0x1036, 0x10000, 0x10000)
+        [void]$script:CpSearch.Focus()
     })
-
-    [void]$dlg.ShowDialog($form)
-
-    try { $img.Dispose() } catch {}
-    try { $dlg.Dispose() } catch {}
-    $script:CpDlg = $null; $script:CpLv = $null; $script:CpItems = $null; $script:CpImg = $null; $script:CpSearch = $null; $script:CpBtnClose = $null; $script:CpBtnApply = $null
+    Update-CpList ''
+    $dlg.ResumeLayout($true)
+    try { Show-ScaledDialog $dlg { Set-CpLayout } }
+    finally { $rowHeight.Dispose() }
 }
+
 $btnControlPanel.Add_Click({ Show-ControlPanelPicker })
 
 $btnBrowseTarget.Add_Click({
@@ -6295,108 +4982,37 @@ $btnBrowseTarget.Add_Click({
     $ofd.CheckFileExists = $false
     $ofd.CheckPathExists = $false
     if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-        $textTarget.Text = $ofd.FileName
         Write-Log "Target file selected : $($ofd.FileName)"
-        # Auto-fill icon
-        $selectedExt = [IO.Path]::GetExtension($ofd.FileName).ToLower()
-        if ($selectedExt -eq '.cpl') {
-            Set-CplIconSource $ofd.FileName
-        }
-        elseif ($selectedExt -eq '.msc') {
-            $radioIcon_TargetDefault.Checked = $true
-        }
-        elseif (Test-IconSourceEmpty) {
-            $radioIcon_TargetDefault.Checked = $true
-        }
-        # Auto-fill working directory if empty
-        if (Test-StringEmpty (Get-CleanInput $textWorkDir.Text)) {
-            if ([IO.File]::Exists($ofd.FileName)) {
-                $textWorkDir.Text = [IO.Path]::GetDirectoryName($ofd.FileName)
-            }
-            elseif ([IO.Directory]::Exists($ofd.FileName)) {
-                $textWorkDir.Text = $ofd.FileName
-            }
-        }
+        Set-DroppedTarget $ofd.FileName
     }
     $ofd.Dispose()
 })
 
-# Target text changed : length tracking + paste detection with auto-split
+# Target text changed : kind of target, length, arguments pasted with it
 $textTarget.Add_TextChanged({
-    # Invalidate shell icon cache when target changes (unless set by shell drop which pre-caches)
-    if (-not $script:SuppressTargetSplit -and $null -ne $script:ShellTargetIconCache) {
-        try { $script:ShellTargetIconCache.Dispose() } catch {}
-        $script:ShellTargetIconCache = $null
-    }
     $currentText = $textTarget.Text
+    $target      = Get-CleanInput $currentText
     if ($currentText -ne $script:PreviousTargetText) { $script:DeclinedSplitText = $null }
     # An AUMID filled in by a dropped app is that app's : it goes when the target changes,
     # or another shortcut would take the app's pin
-    if ($null -ne $script:AutoAumid -and (Get-CleanInput $currentText) -ne $script:AutoAumidTarget) {
+    if ($null -ne $script:AutoAumid -and $target -ne $script:AutoAumidTarget) {
         if ($textAumid.Text -eq $script:AutoAumid) { $textAumid.Text = '' }
         $script:AutoAumid = $null
         $script:AutoAumidTarget = $null
     }
-    $len = (Get-CleanInput $currentText).Length
-    $labelTargetLen.Text = "$len / $($script:MaxTargetPath)"
-    $labelTargetLen.ForeColor = if ($len -gt $script:MaxTargetPath) { [System.Drawing.Color]::Red } else {
-        if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(140,140,140) } else { [System.Drawing.Color]::Gray }
-    }
-    # Shell target detection (CLSID paths)
-    $isShell = $script:ShellTargetRegex.IsMatch($currentText.TrimStart())
-    Set-SpecialTargetMode 'Shell' $isShell
-    if ($isShell) {
-        $labelTargetLen.Text = "Shell CLSID"
-        $labelTargetLen.ForeColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(100,180,255) } else { [System.Drawing.Color]::FromArgb(0,100,180) }
-    }
-    # URL target detection
-    if (-not $isShell) {
-        $isUrl = $script:UrlTargetRegex.IsMatch($currentText.TrimStart())
-        Set-SpecialTargetMode 'Url' $isUrl
-        if ($isUrl) {
-            $labelTargetLen.Text = "URL"
-            $labelTargetLen.ForeColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(100,200,100) } else { [System.Drawing.Color]::FromArgb(0,130,60) }
-        }
-    }
-    else {
-        Set-SpecialTargetMode 'Url' $false
-    }
-    # Paste detection : text grew by more than 1 char and contains a space
-    if (-not $script:SuppressTargetSplit) {
-        $prevLen = $script:PreviousTargetText.Length
-        $delta   = $currentText.Length - $prevLen
-        if ($delta -gt 1 -and $currentText.Contains(' ')) {
-            Invoke-TargetSplit $currentText
-        }
-    }
-    # Disable AUMID for non-executable targets (shell/URL already handled by Set-SpecialTargetMode)
-    if ($script:IsShellTarget) {
-        $textAumid.Enabled = $true
-        $normalColor = if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(160,160,160) } else { [System.Drawing.Color]::FromArgb(100,100,100) }
-        $labelAumid.ForeColor     = $normalColor
-        $labelAumidHelp.ForeColor = $normalColor
-    }
-    elseif (-not $script:IsUrlTarget) {
-        $cleanTarget = Get-CleanInput $currentText
-        $targetExt = ''
-        if (-not (Test-StringEmpty $cleanTarget)) {
-            try { $targetExt = [IO.Path]::GetExtension($cleanTarget).ToLower() } catch {}
-        }
-        $isExecutable = @('.exe','.bat','.cmd','.ps1','.vbs','.com','.msi','.wsf','.scr') -contains $targetExt
-        $textAumid.Enabled = $isExecutable
-        $aumidDimColor = if (-not $isExecutable) {
-            if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(80,80,80) } else { [System.Drawing.Color]::FromArgb(180,180,180) }
-        }
-        else {
-            if ($script:IsDarkMode) { [System.Drawing.Color]::FromArgb(160,160,160) } else { [System.Drawing.Color]::FromArgb(100,100,100) }
-        }
-        $labelAumid.ForeColor     = $aumidDimColor
-        $labelAumidHelp.ForeColor = $aumidDimColor
+    $isShell = $script:ShellTargetRegex.IsMatch($target)
+    $isUrl   = -not $isShell -and $script:UrlTargetRegex.IsMatch($target)
+    # A document, a folder or a console has no AUMID
+    $targetExt = ''
+    try { $targetExt = [IO.Path]::GetExtension($target).ToLower() } catch {}
+    Set-TargetMode $isShell $isUrl ($isShell -or $target -eq '' -or (-not $isUrl -and $script:AumidExtensions -contains $targetExt))
+    # A paste (more than one character at once) may hold arguments
+    if (-not $script:SuppressTargetSplit -and $currentText.Length - $script:PreviousTargetText.Length -gt 1 -and $currentText.Contains(' ')) {
+        Invoke-TargetSplit $currentText
+        $target = Get-CleanInput $textTarget.Text
     }
     # A .cpl typed again after another target brings its icon again
-    if ($null -ne $script:CplIconTarget -and (Get-CleanInput $currentText) -ne $script:CplIconTarget) {
-        $script:CplIconTarget = $null
-    }
+    if ($null -ne $script:CplIconTarget -and $target -ne $script:CplIconTarget) { $script:CplIconTarget = $null }
     # Refresh icon preview when Target Default is selected (icon depends on target), and take
     # the icon of a .cpl the user types : once the user pauses while typing, at once when the
     # program sets the target (an imported shortcut keeps its own icon)
@@ -6404,12 +5020,10 @@ $textTarget.Add_TextChanged({
         $script:TargetPreviewDebounceTimer.Stop()
         $script:TargetPreviewDebounceTimer.Start()
     }
-    elseif ($radioIcon_TargetDefault.Checked) {
-        Update-IconPreview
-    }
+    elseif ($radioIcon_TargetDefault.Checked) { Update-IconPreview }
     $script:PreviousTargetText = $textTarget.Text
+    Update-TargetLength
     Update-ArgsLength
-    Request-CreateButtonUpdate
 })
 # Target lost focus : auto-split if user typed a target+args combo manually
 $textTarget.Add_Leave({
@@ -6473,13 +5087,13 @@ $textAumid.Add_KeyPress({
 # AUMID sanitization on text change (handles paste with invalid chars)
 $textAumid.Add_TextChanged({
     $current = $this.Text
-    $clean = $script:AumidCleanRegex.Replace($current, '')
-    $clean = $script:AumidLeadDotRegex.Replace($clean, '')
-    if ($clean -ne $current) {
-        $pos = $this.SelectionStart
-        $diff = $current.Length - $clean.Length
-        $this.Text = $clean
-        $this.SelectionStart = [Math]::Max(0, [Math]::Min($pos - $diff, $clean.Length))
+    if ($current -cne $script:ImportedAumid) {
+        $clean = $script:AumidLeadDotRegex.Replace($script:AumidCleanRegex.Replace($current, ''), '')
+        if ($clean -ne $current) {
+            $position = $this.SelectionStart - ($current.Length - $clean.Length)
+            $this.Text = $clean
+            $this.SelectionStart = [Math]::Max(0, [Math]::Min($position, $clean.Length))
+        }
     }
     Request-CreateButtonUpdate
 })
@@ -6543,232 +5157,97 @@ $textLnkPath.Add_TextChanged({
     }
 })
 
-#region ── CREATE SHORTCUT LOGIC ─
+#region -- CREATE SHORTCUT LOGIC -
+
+# A location typed just before a click is checked first, as when the user pauses
+function Complete-LnkPathEntry {
+    if (-not $script:LnkPathDebounceTimer.Enabled) { return }
+    $script:LnkPathDebounceTimer.Stop()
+    Update-LnkPathState
+}
 
 $btnCreate.Add_Click({
+    $stageDirectory = $null
     try {
-        # A location typed just before the click is checked first, as when the user pauses
-        if ($script:LnkPathDebounceTimer.Enabled) {
-            $script:LnkPathDebounceTimer.Stop()
-            Update-LnkPathState
-        }
+        Complete-LnkPathEntry
+        $extension = if ($script:IsUrlTarget) { '.url' } else { '.lnk' }
         $lnkPath = Get-CleanInput $textLnkPath.Text
-        $useEmbed = $radioIcon_Base64.Checked -or ($radioIcon_AnyFile.Checked -and $radioEmbedIcon.Checked)
-        if ($script:IsUrlTarget) {
-            if (-not $lnkPath.EndsWith('.url', [System.StringComparison]::OrdinalIgnoreCase)) { $lnkPath += '.url' }
-        }
-        else {
-            if (-not $lnkPath.EndsWith('.lnk', [System.StringComparison]::OrdinalIgnoreCase)) { $lnkPath += '.lnk' }
-        }
-        # NTFS check for embed mode
-        if ($useEmbed -and -not (Test-NtfsVolume $lnkPath)) {
-            Write-Log "Shortcut creation blocked : destination not NTFS and embed mode selected" -Level Error
-            [System.Windows.Forms.MessageBox]::Show(
-                "The destination cannot hold NTFS alternate data streams (FAT, exFAT, some cloud folders).`nADS icon embedding requires them.`n`nSwitch to 'Standard path' or choose an NTFS or ReFS destination.",
-                "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            return
-        }
-        $lnkDir = [IO.Path]::GetDirectoryName($lnkPath)
-        if (-not [IO.Directory]::Exists($lnkDir)) {
-            [IO.Directory]::CreateDirectory($lnkDir) | Out-Null
-            Write-Log "Created directory for shortcut : $lnkDir"
-        }
-        $existingLnk = [IO.File]::Exists($lnkPath)
-        $backupPath  = $null
-        if ($existingLnk) {
-            # A name no file has : the backup never replaces a file of the user
-            do { $backupPath = '{0}.{1}.bak' -f $lnkPath, [Guid]::NewGuid().ToString('N').Substring(0, 8) }
-            while ([IO.File]::Exists($backupPath) -or [IO.Directory]::Exists($backupPath))
-            [IO.File]::Move($lnkPath, $backupPath)
-        }
-        $saveCommitted = $false
-        try {
-        # Detect .cpl targets and auto-convert to shell shortcut
-        $createTargetPath = Get-CleanInput $textTarget.Text
-        $createTargetExt = ''
-        try { $createTargetExt = [IO.Path]::GetExtension($createTargetPath).ToLower() } catch {}
-        if ($createTargetExt -eq '.cpl' -and -not $script:IsShellTarget -and -not $script:IsUrlTarget) {
-            $cplItem = Resolve-CplControlPanelItem $createTargetPath
-            if ($null -ne $cplItem) {
-                New-CplItemShortcut $lnkPath $cplItem
-                $saveCommitted = $true
-                $action = if ($existingLnk) { "updated" } else { "created" }
-                Write-Log "CPL shortcut $action via PIDL : $lnkPath -> $($cplItem.Path)"
-                Invoke-CreateButtonFlash ([char]0x2714 + " " + ($action.Substring(0,1).ToUpper() + $action.Substring(1)))
-                return
-            }
-            Write-Log "CPL namespace resolution failed for '$createTargetPath', falling back to standard shortcut" -Level Warning
-        }
-        # Arguments length warning
-        $argsLen = $textArgs.Text.Length
-        if ($argsLen -gt $script:MaxArgsCmdExe -and $argsLen -le $script:MaxArgsCreateProcess) {
-            $result = [System.Windows.Forms.MessageBox]::Show(
+        if (-not $lnkPath.EndsWith($extension, [StringComparison]::OrdinalIgnoreCase)) { $lnkPath += $extension }
+        $length = $textArgs.Text.Length
+        if ($length -gt $script:MaxArgsCmdExe -and $length -le $script:MaxArgsCreateProcess) {
+            $answer = [System.Windows.Forms.MessageBox]::Show(
                 "Arguments exceed 8,191 characters (cmd.exe limit).`nThe shortcut may not work if launched via cmd.exe.`n`nContinue?",
                 "Warning", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
-            if ($result -ne [System.Windows.Forms.DialogResult]::Yes) {
-                Write-Log "User cancelled shortcut creation (argument length warning)" -Level Debug
-                return
-            }
+            if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         }
-        # Create the shortcut
-        $result = New-ShortcutFromFields $lnkPath
-        if ($null -eq $result) {
-            [System.Windows.Forms.MessageBox]::Show("Failed to build icon from current source.", "Error",
-                [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-            return
+        $stageDirectory = New-StagingDirectory
+        $staged = [IO.Path]::Combine($stageDirectory, "shortcut$extension")
+        $icon   = New-ShortcutFromFields $staged ([IO.Path]::GetFileNameWithoutExtension($lnkPath))
+        if ($icon.Mode -eq 'embed' -and -not (Test-NtfsVolume $lnkPath)) {
+            throw "The destination cannot hold NTFS alternate data streams (FAT, exFAT, some cloud folders), which embedding an icon requires.`n`nSwitch to 'Standard path' or choose an NTFS or ReFS destination."
         }
-        $saveCommitted = $true
-        # Build result message
-        $action    = if ($existingLnk) { "updated" } else { "created" }
-        $targetPath = Get-CleanInput $textTarget.Text
-        $typeLabel = if ($script:IsUrlTarget) { "URL shortcut" } elseif ($script:IsShellTarget) { "Shell shortcut" } else { "Shortcut" }
-        $targetLabel = if ($script:IsUrlTarget) { "URL" } elseif ($script:IsShellTarget) { "Shell path" } else { "Target" }
-        $iconMsg = switch ($result.IconMode) {
-            'embed' {
-                $adsLength = Get-AdsIconLength -FilePath $lnkPath
-                if ($adsLength -gt 0) { "Icon embedded as ADS : $adsLength bytes" }
-                else {
-                    Write-Log "Shortcut saved but ADS embedding may have failed : $lnkPath" -Level Warning
-                    [System.Windows.Forms.MessageBox]::Show(
-                        "Shortcut saved but ADS icon embedding may have failed.`nCheck : $lnkPath",
-                        "Warning", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
-                    return
-                }
-            }
-            'standard' { "Icon : $($result.IconFilePath) (index $($result.IconIndex))" }
-            default    { "Icon : default (Windows)" }
-        }
-        Write-Log "$typeLabel $action : $lnkPath ($($result.IconMode))"
-        Invoke-CreateButtonFlash ([char]0x2714 + " " + ($action.Substring(0,1).ToUpper() + $action.Substring(1)))
-        }
-        finally {
-            if ($null -ne $backupPath -and [IO.File]::Exists($backupPath)) {
-                if ($saveCommitted) {
-                    try { [IO.File]::Delete($backupPath) } catch {}
-                }
-                else {
-                    try {
-                        if ([IO.File]::Exists($lnkPath)) { [IO.File]::Delete($lnkPath) }
-                        [IO.File]::Move($backupPath, $lnkPath)
-                    } catch {}
-                }
-            }
-        }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lnkPath))
+        # An existing shortcut keeps what the fields do not show ("Run as administrator"...)
+        if ($extension -eq '.lnk' -and [IO.File]::Exists($lnkPath)) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged) } catch {} }
+        $write = Write-ShortcutFile $staged $icon.IcoBytes $lnkPath
+        Remove-OldIconStream $write
+        if ($write.Existed) { [TaskbarPinHelper]::NotifyShortcutChanged($lnkPath) }
+        $script:SavedFields = Get-FieldsKey
+        $action = if ($write.Existed) { 'Updated' } else { 'Created' }
+        Write-Log "Shortcut $($action.ToLower()) : $lnkPath -> $(Get-CleanInput $textTarget.Text) (icon : $($icon.Mode))"
+        Invoke-CreateButtonFlash ([char]0x2714 + " $action")
     }
     catch {
-        Write-Log "Error creating shortcut : $($_.Exception.Message)" -Level Error
-        [System.Windows.Forms.MessageBox]::Show(
-            "Error creating shortcut :`n$($_.Exception.Message)",
-            "Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        $reason = $_.Exception.GetBaseException().Message
+        Write-Log "Error creating shortcut : $reason" -Level Error
+        [void][System.Windows.Forms.MessageBox]::Show("Error creating shortcut :`n$reason", "Error",
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    }
+    finally {
+        Remove-StagingDirectory $stageDirectory
+        Request-CreateButtonUpdate
     }
 })
 
 $btnPin.Add_Click({
-    if ($script:PinButtonBusy -or $script:TaskbarPinBusy) {
-        return
-    }
+    if ($script:PinButtonBusy -or $script:TaskbarPinBusy) { return }
     $script:PinButtonBusy = $true
-    $pinTempDirectory = $null
-    $lnkToPin = $null
+    $stageDirectory = $null
     try {
         $btnPin.Enabled = $false
-        $form.UseWaitCursor = $true
-        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
-        [System.Windows.Forms.Application]::DoEvents()
-        $lnkPath = Get-CleanInput $textLnkPath.Text
-        # Case 1 : existing .lnk on disk
-        if ((-not (Test-StringEmpty $lnkPath)) -and $lnkPath.EndsWith('.lnk', [System.StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($lnkPath)) {
-            $lnkToPin = $lnkPath
-            Write-Log "Pin to Taskbar : using existing .lnk : $lnkPath"
+        Set-BusyCursor $true
+        Complete-LnkPathEntry
+        $lnkPath  = Get-CleanInput $textLnkPath.Text
+        $isOnDisk = $lnkPath.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -and [IO.File]::Exists($lnkPath)
+        if ($isOnDisk -and $script:SavedFields -ceq (Get-FieldsKey)) {
+            Write-Log "Pin to Taskbar : the shortcut as it is on disk, $lnkPath"
+            Invoke-TaskbarPin $lnkPath (Read-AdsIcon $lnkPath) $false
         }
         else {
-            # Case 2 : build temp .lnk from current fields
-            $targetPath = Get-CleanInput $textTarget.Text
-            if (Test-StringEmpty $targetPath) {
-                return
-            }
-            $displayName = Get-PinShortcutName $lnkPath $targetPath (Get-ActiveDescription)
-            $pinTempDirectory = New-PinStagingDirectory
-            $lnkToPin = [IO.Path]::Combine($pinTempDirectory, "$displayName.lnk")
-            if ($script:IsUrlTarget) {
-                # URL targets : create a .lnk that opens the URL via explorer.exe
-                $pinAumid = Get-ActiveAumid
-                $pinDesc  = Get-ActiveDescription
-                if (Test-StringEmpty $pinDesc) {
-                    $pinDesc = $displayName
-                }
-                $pinIcoBytes = Get-IcoBytesFromCurrentSource
-                if ($null -ne $pinIcoBytes -and $pinIcoBytes.Length -gt 0) {
-                    [ShortcutHelper]::CreateWithEmbeddedIcon($lnkToPin, "explorer.exe", $targetPath, ([byte[]]$pinIcoBytes), $pinAumid, $pinDesc)
-                    Write-AdsIcon -FilePath $lnkToPin -IcoBytes ([byte[]]$pinIcoBytes)
-                }
-                else {
-                    [ShortcutHelper]::CreateWithStandardIcon($lnkToPin, "explorer.exe", $targetPath, "", 0, $pinAumid, $pinDesc)
-                }
-                Write-Log "Pin to Taskbar : built URL .lnk via explorer.exe : $lnkToPin"
-            }
-            else {
-                # Detect .cpl targets and create a PIDL shortcut via Control Panel namespace
-                $pinTargetExt = ''
-                try { $pinTargetExt = [IO.Path]::GetExtension($targetPath).ToLower() } catch {}
-                if ($pinTargetExt -eq '.cpl') {
-                    $cplItem = Resolve-CplControlPanelItem $targetPath
-                    if ($null -ne $cplItem) {
-                        # $displayName : the shortcut location's name, else the Control Panel's name
-                        New-CplItemShortcut $lnkToPin $cplItem
-                        Write-Log "Pin to Taskbar : .cpl resolved to PIDL shortcut : $lnkToPin -> $($cplItem.Path)"
-                    }
-                    else {
-                        Write-Log "Pin to Taskbar : .cpl namespace resolution failed, standard fallback" -Level Warning
-                        $result = New-ShortcutFromFields $lnkToPin
-                        if ($null -eq $result) {
-                            [System.Windows.Forms.MessageBox]::Show("Failed to build shortcut for pinning.", "Pin to Taskbar",
-                                [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-                            return
-                        }
-                    }
-                }
-                else {
-                    $result = New-ShortcutFromFields $lnkToPin
-                    if ($null -eq $result) {
-                        [System.Windows.Forms.MessageBox]::Show("Failed to build shortcut for pinning.", "Pin to Taskbar",
-                            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
-                        return
-                    }
-                    Write-Log "Pin to Taskbar : built temp .lnk : $lnkToPin"
-                }
-            }
-        }
-        $success = Invoke-TaskbarPin $lnkToPin
-        if ($success) {
-            Write-Log "Taskbar pin successful : $lnkToPin"
-        }
-        else {
-            [System.Windows.Forms.MessageBox]::Show(
-                "Failed to pin shortcut to taskbar.`nCheck the log for details.",
-                "Pin to Taskbar", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            $name = Get-PinShortcutName $lnkPath (Get-CleanInput $textTarget.Text) (Get-ActiveDescription)
+            $stageDirectory = New-StagingDirectory
+            $staged = [IO.Path]::Combine($stageDirectory, "$name.lnk")
+            Write-Log "Pin to Taskbar : a shortcut made from the fields, $name"
+            $icon = New-ShortcutFromFields $staged $name -ForPin
+            if ($isOnDisk) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged) } catch {} }
+            Invoke-TaskbarPin $staged $icon.IcoBytes (-not $isOnDisk)
         }
     }
     catch {
-        Write-Log "Taskbar pin error : $($_.Exception.Message)" -Level Error
-        [System.Windows.Forms.MessageBox]::Show(
-            "Error pinning to taskbar :`n$($_.Exception.Message)",
-            "Pin to Taskbar", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        $reason = $_.Exception.GetBaseException().Message
+        Write-Log "Taskbar pin failed : $reason" -Level Error
+        [void][System.Windows.Forms.MessageBox]::Show("Failed to pin the shortcut to the taskbar :`n$reason", "Pin to Taskbar",
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
     }
     finally {
+        Remove-StagingDirectory $stageDirectory
         $script:PinButtonBusy = $false
-        try {
-            Remove-PinStagingDirectory $pinTempDirectory
-        } catch {
-            Write-Log "Pin staging cleanup failed : $($_.Exception.Message)" -Level Warning
-        }
-        $form.UseWaitCursor = $false
-        $form.Cursor = [System.Windows.Forms.Cursors]::Default
+        Set-BusyCursor $false
         Update-PinButtonState
     }
 })
 
-#region ── GLOBAL EVENTS ─
+#region -- GLOBAL EVENTS -
 
 Update-LoadingPopup 90 "Loading..."
 
@@ -6776,7 +5255,7 @@ Update-LoadingPopup 90 "Loading..."
 # from the taskbar while the app was in the background is reflected on return.
 $form.Add_Activated({ try { Update-PinButtonState } catch {} })
 
-# ── Drop zone cache ──
+# -- Drop zone cache --
 $script:CachedDropZones = $null
 function Build-DropZoneCache {
     return @(
@@ -6787,7 +5266,7 @@ function Build-DropZoneCache {
     )
 }
 
-# ── .NET OLE drag-drop (yellow borders during drag, requires STA thread) ──
+# -- .NET OLE drag-drop (yellow borders during drag, requires STA thread) --
 $oleDragDropEnabled = $false
 $isSta = ([Threading.Thread]::CurrentThread.GetApartmentState() -eq [Threading.ApartmentState]::STA)
 if ($isSta -and -not $isAdmin) {
@@ -6861,8 +5340,7 @@ $form.add_OnWindowMessage({
         }
         0x001A {
             try {
-                $regObj = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -ErrorAction SilentlyContinue
-                $isDarkNow = ($null -ne $regObj -and $regObj.AppsUseLightTheme -eq 0)
+                $isDarkNow = Test-SystemDarkMode
                 # Windows broadcasts this message for many settings : only a change of the
                 # system theme itself overrides the user's own Dark mode choice
                 if ($isDarkNow -ne $script:SystemDarkMode) {
@@ -6879,64 +5357,27 @@ $form.add_OnWindowMessage({
 # Live per-monitor DPI change. Geometry is rescaled with the framework's own
 # Control.Scale (which repositions/resizes every control AND honours anchors,
 # so nested anchored controls inside Dock=Fill containers don't collapse).
-# Control.Scale does NOT touch fonts, so those are scaled separately on the
-# leaf controls (and the two group boxes, which paint their own title).
+# Control.Scale does NOT touch fonts, which are scaled separately.
 $form.add_DpiScaleChanged({
     param($newScale)
-    $oldScale = $script:DPI_Factor
-    if ($null -eq $oldScale -or $oldScale -le 0) { $oldScale = 1.0 }
-    $ratio = [float]$newScale / [float]$oldScale
-    if ($ratio -le 0) { $ratio = 1 }
+    $ratio = [float]$newScale / [float]$script:DPI_Factor
     if ([Math]::Abs($ratio - 1.0) -lt 0.001) { return }
-
-    $script:DpiFontCache = @{}
-    $getScaledFont = {
-        param($f, $r)
-        $sz  = [float]$f.Size * [float]$r
-        $key = '{0}|{1}|{2}' -f $f.FontFamily.Name, $sz, [int]$f.Style
-        if ($script:DpiFontCache.ContainsKey($key)) { return $script:DpiFontCache[$key] }
-        $nf = New-Object System.Drawing.Font($f.FontFamily, $sz, $f.Style)
-        $script:DpiFontCache[$key] = $nf
-        return $nf
-    }
-
     $formLoc = $form.Location
     $form.SuspendLayout()
     try {
         $form.Scale((New-Object System.Drawing.SizeF([float]$ratio, [float]$ratio)))
-
-        $stack = New-Object System.Collections.Stack
-        $stack.Push($form)
-        while ($stack.Count -gt 0) {
-            $c = $stack.Pop()
-            foreach ($ch in $c.Controls) { $stack.Push($ch) }
-            if ($c -eq $form) { continue }
-            $isLeaf = ($c -is [System.Windows.Forms.Label]) -or
-                      ($c -is [System.Windows.Forms.Button]) -or
-                      ($c -is [System.Windows.Forms.TextBox]) -or
-                      ($c -is [System.Windows.Forms.RadioButton]) -or
-                      ($c -is [System.Windows.Forms.CheckBox]) -or
-                      ($c -is [TitleBarButton])
-            try { if ($isLeaf -and $null -ne $c.Font) { $c.Font = & $getScaledFont $c.Font $ratio } } catch {}
-        }
-        # Group box titles are painted from the control Font (not a leaf control).
-        foreach ($g in @($groupIcon, $groupShortcut)) {
-            try { if ($null -ne $g.Font) { $g.Font = & $getScaledFont $g.Font $ratio } } catch {}
-        }
+        Resize-ControlTree $form 1 $ratio
         $script:DPI_Factor = [float]$newScale
     } finally {
         $form.Location = $formLoc
         $form.ResumeLayout($true)
-        $script:DpiFontCache = $null
     }
     # The About trapezoid derives its inset from the button's ACTUAL Width and
     # the constant notchBottomWidth/notchTopWidth ratio (scale-invariant), so
-    # both the region and the border stay matched — the notch vars must NOT be
+    # both the region and the border stay matched : the notch vars must NOT be
     # rescaled. Only re-center the button, authoritatively, after Control.Scale
     # + the titleBar Resize handler.
-    try {
-        $btnAbout.Location = New-Object System.Drawing.Point([int](($titleBar.Width - $btnAbout.Width) / 2), 0)
-    } catch {}
+    $btnAbout.Location = New-Object System.Drawing.Point([int](($titleBar.Width - $btnAbout.Width) / 2), 0)
     $form.Invalidate($true)
 })
 
@@ -6944,10 +5385,7 @@ $form.Add_Load({
     Update-LoadingPopup 95 "Finalizing..."
     # Detect and apply system theme before the form becomes visible
     $isDarkSystem = $false
-    try {
-        $regObj = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -ErrorAction SilentlyContinue
-        if ($null -ne $regObj -and $regObj.AppsUseLightTheme -eq 0) { $isDarkSystem = $true }
-    } catch { }
+    try { $isDarkSystem = Test-SystemDarkMode } catch {}
     Write-Log "System theme detected : $(if ($isDarkSystem) {'Dark'} else {'Light'})"
     $script:SystemDarkMode = $isDarkSystem
     # The theme is applied in both cases : the box already unchecked raises no CheckedChanged
@@ -6980,7 +5418,7 @@ $form.Add_Shown({
 
 $form.Add_Click({ $form.ActiveControl = $null })
 
-#region ── CLEANUP ─
+#region -- CLEANUP -
 
 $script:CleanupDone = $false
 function Invoke-ApplicationCleanup {
@@ -6992,31 +5430,26 @@ function Invoke-ApplicationCleanup {
         try { $nw.ReleaseHandle() } catch {}
     }
     $script:HitTestNativeWindows.Clear()
-    # Stop debounce timer
-    try { $script:CreateBtnDebounceTimer.Stop(); $script:CreateBtnDebounceTimer.Dispose() } catch {}
-    try { $script:Base64DebounceTimer.Stop(); $script:Base64DebounceTimer.Dispose() } catch {}
-    try { $script:TargetPreviewDebounceTimer.Stop(); $script:TargetPreviewDebounceTimer.Dispose() } catch {}
-    try { $script:LnkPathDebounceTimer.Stop(); $script:LnkPathDebounceTimer.Dispose() } catch {}
+    # Stop the timers
+    foreach ($timer in @($script:CreateBtnDebounceTimer, $script:Base64DebounceTimer, $script:TargetPreviewDebounceTimer, $script:LnkPathDebounceTimer)) { $timer.Stop(); $timer.Dispose() }
     try { Reset-CreateButtonFlash } catch {}
     # Dispose GDI resources
     foreach ($pen in @($script:FormBorderPenLight, $script:FormBorderPenDark, $script:DropZonePen, $script:GroupBoxBorderPen)) {
         if ($null -ne $pen) { try { $pen.Dispose() } catch {} }
     }
     if ($null -ne $script:CurrentPreviewBitmap) { try { $script:CurrentPreviewBitmap.Dispose() } catch {} }
-    if ($null -ne $script:ShellTargetIconCache) { try { $script:ShellTargetIconCache.Dispose() } catch {} }
     # Dispose icon index menu and its images
     foreach ($item in $script:IconIndexMenu.Items) {
         if ($item.Image) { try { $item.Image.Dispose() } catch {} }
     }
     try { $script:IconIndexMenu.Dispose() } catch {}
-    foreach ($bitmap in @($script:CpIconCache.Values)) { if ($null -ne $bitmap) { try { $bitmap.Dispose() } catch {} } }
+    foreach ($item in @($script:CpItems)) { if ($null -ne $item -and $null -ne $item.Icon) { $item.Icon.Dispose() } }
     # Dispose icon resources
     if ($null -ne $iconImage)      { try { $iconImage.Dispose() }      catch {} }
     if ($null -ne $taskIcon)       { try { $taskIcon.Dispose() }       catch {} }
     if ($null -ne $taskIconStream) { try { $taskIconStream.Dispose() } catch {} }
     # Start Menu shortcut lifecycle
-    $taskbarLnk = [IO.Path]::Combine($script:TaskbarPinDir, $script:LnkName)
-    $taskbarPinExists = (Test-OwnTaskbarPin) -or (Test-CurrentTaskbarPin $taskbarLnk -PreserveOnReadFailure)
+    $taskbarPinExists = Test-TaskbarPin ([IO.Path]::Combine($script:TaskbarPinDir, $script:LnkName)) $script:AppId $true
     if ($taskbarPinExists) { Write-Log "Taskbar pin exists, preserving Start Menu shortcut as icon source" }
     $startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
     if ([IO.File]::Exists($startMenuLnk)) {
@@ -7044,10 +5477,202 @@ $form.Add_FormClosed({
     Invoke-ApplicationCleanup
 })
 
-#region ── RUN ─
+#region -- RUN -
 
 Write-Log "ResumeLayout completed, autoscaling applied"
 $form.ResumeLayout($true)
 [System.Windows.Forms.Application]::Run($form)
 try { $form.Dispose() } catch {}
-Write-Log "═══ $($script:AppName) ended ═══"
+Write-Log "=== $($script:AppName) ended ==="
+
+# SIG # Begin signature block
+# MIIjRAYJKoZIhvcNAQcCoIIjNTCCIzECAQExDzANBglghkgBZQMEAgEFADB5Bgor
+# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCArzhB38etmwPmH
+# Qz3GzHuIk23+gmKaHmpLz53edhO0xaCCDcowggbWMIIEvqADAgECAhBIhx2qURo9
+# DzW+lpkouSS/MA0GCSqGSIb3DQEBCwUAMHUxCzAJBgNVBAYTAkdSMTcwNQYDVQQK
+# DC5IZWxsZW5pYyBBY2FkZW1pYyBhbmQgUmVzZWFyY2ggSW5zdGl0dXRpb25zIENB
+# MS0wKwYDVQQDDCRIQVJJQ0EgQ29kZSBTaWduaW5nIFJTQSBSb290IENBIDIwMjEw
+# HhcNMjEwMzE5MDkyMTM0WhcNMzYwMzE1MDkyMTMzWjBoMQswCQYDVQQGEwJHUjE3
+# MDUGA1UECgwuSGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2VhcmNoIEluc3RpdHV0
+# aW9ucyBDQTEgMB4GA1UEAwwXSEFSSUNBIENvZGUgU2lnbmluZyBSU0EwggIiMA0G
+# CSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDfUCW6ir2aCBceDtMsUY5RNUO58QmM
+# AoyFJgzi+H3wPEVQ8ITSyhRy+PgBxt86rQStcb3cxbaj/xvLIhJY8NO7sIpJjMXb
+# HrsYRyMCU691CflRk68jZ/DzrvbtDQYdnvv4R8FGQtwsc8QZ5WziaRyG0vJ0qO/j
+# b8uyq73/kBxhaujTeVh/Wr74s6ZomNKxy9gt0A8+fOb4Br0Uhlzcrcl5nV3E2FPp
+# 8CF5Z4A7gnGcFPaTtBrWgmonW7q3dFiJp2OyFFUDAOrr9ZUJbSHKw8H0a5AQWREq
+# CSlCNy9mobbIIwhXL1wJFCMhBYb0tKct7O/ABqfixQjPOCgAGKh0JTsZzq4myyF2
+# MdQGIzFDOxt3mso9lg+T66KJdo3pXks/Tv322t5EiHqHeHXXUchNcTatAMQGx0qt
+# qd2fihRNTPdVkw7pctADrGk8CKfHshIN2Q7dU6QRh5szEMX/uWjUZKCuA+8U9FU1
+# aE/Ed1WtGQHz9kqD3QfI/SDff02SYPCFWqhkrgSIvknfTffD5T4c2jB6A0rGfxvW
+# D+8HpkeVUEYK6Cw77vszpnz+i6TvnkmvxMiBzKf8Iopp2xvvjyjL8C+qa+IU4z6K
+# U5GNlVY4VfLzZB2MENql8w4zomq1IVRO9/k6ZVcN0gcy+iwJa6tFhdtUqBM2A5dW
+# AlEBqq5AFqG1zQIDAQABo4IBbTCCAWkwEgYDVR0TAQH/BAgwBgEB/wIBADAfBgNV
+# HSMEGDAWgBS0ZBZI6PxaSzMpieuZQLkgtPZhGjBcBggrBgEFBQcBAQRQME4wTAYI
+# KwYBBQUHMAKGQGh0dHA6Ly9yZXBvLmhhcmljYS5nci9jZXJ0cy9IQVJJQ0EtQ29k
+# ZVNpZ25pbmctUm9vdC0yMDIxLVJTQS5jZXIwRAYDVR0gBD0wOzA5BgRVHSAAMDEw
+# LwYIKwYBBQUHAgEWI2h0dHA6Ly9yZXBvLmhhcmljYS5nci9kb2N1bWVudHMvQ1BT
+# MBMGA1UdJQQMMAoGCCsGAQUFBwMDMEoGA1UdHwRDMEEwP6A9oDuGOWh0dHA6Ly9j
+# cmwuaGFyaWNhLmdyL0hBUklDQS1Db2RlU2lnbmluZy1Sb290LTIwMjEtUlNBLmNy
+# bDAdBgNVHQ4EFgQUqew1FOtuZwUOxG0JDKByBiG0yi4wDgYDVR0PAQH/BAQDAgGG
+# MA0GCSqGSIb3DQEBCwUAA4ICAQCFxToy2YA32LeW4gEX8moH4LIKqVz1MW67R38a
+# LU9Tzox/qyoioA5uINwzgn+4vZBaiBSTkZlvVs0JEGuaE+/0LysWxt40olh0MRa2
+# yVdCued32+kAqS6sb2KY1bhET+Ow9XbxPYiIdYRgDTMaI/SrIDIRW/BKe0SkWKBq
+# yWEsW1Wp/S4IYi8dEx90PndZNerfuwifBwb9bYLTNyejc9Qryq0K8Xtw7WO6MbGw
+# sb+HRuWb4zpvT12g7WJKrdIA7iTC577sC8H3ummjhcqBynUqrosaXhHNpzbcp4xG
+# S5zCh80gtFsgHDF1p652jNvpci+AZ40+YWrvUd0vMFLSL1PLGx/hWOUmPW9rOdxI
+# XHPnpEM3J6d2VhHf1tmtDoUyvpbn++3VzB57seVWedC900yIVf/65YfyTPb2s/mr
+# U0RDHzGNXtacOoAOdtPMahSD0/cZHky/ib21KS1S7paqx6sAFZ/x7QvcKW9QpycJ
+# 4b+XJduZBbFEgatYAyZRI/X8FVqMhNSsQNaqusGZSUKhKlrQ5nuV+aVD9C1pa/Cs
+# ZE2BsvHtGCqXGyN4m1lSgHALecU07qPzRAEJAR2zFRYphmZdOdK6Ibrc7/A435OZ
+# asztJvGpuJlEgbD3RodPZsr7wJ8yBJ3GXWQlPzjh/cHIlvaocD7PaXDQmrBWnTs5
+# GSvDATCCBuwwggTUoAMCAQICEBw6LqlTWyPXYfr3cXAXou8wDQYJKoZIhvcNAQEL
+# BQAwaDELMAkGA1UEBhMCR1IxNzA1BgNVBAoMLkhlbGxlbmljIEFjYWRlbWljIGFu
+# ZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExIDAeBgNVBAMMF0hBUklDQSBDb2Rl
+# IFNpZ25pbmcgUlNBMB4XDTI2MDkyODA1MzY0M1oXDTI3MDkyODA1MzY0M1owaDEL
+# MAkGA1UEBhMCRlIxFTATBgNVBAcMDFNhaW50LUF1bsOoczEPMA0GA1UEBAwGR2ls
+# bGV0MRQwEgYDVQQqDAtMZW8gQW50b25pbjEbMBkGA1UEAwwSTGVvIEFudG9uaW4g
+# R2lsbGV0MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAuVPmpa86snLl
+# x30vDPw+Y0Uw5LoKcY99gCfqnFTTIdBALrTvXoPrbhzW+R3IDcewwcdUbNDHiEiO
+# Na5tzO9wFQH0apUs9AlxCRqZMZ9t+BXpTxMKZwDez/37gHAFkRNfHzuMDTzo/xif
+# jOCoGaIecFT3ytazkI1FObG+KQ8JQ9l5E+sg8zo5x8qD8VkoFAUH/9nH++QBoYa0
+# AXp+DuClJWhnrRwsxLQaVk3IkJTKNxXLTZPHO6t5Z83HQo1yOYx0Xhlrqq5bxk97
+# T+wUlt8Rq9mwP09dlTTxjCPeb+n322/+GuGJL0X2lFtBz4FjTxTBWuS7GgovUC5a
+# KfWsFjdx9175oHrO/KCzLUiZDhTETe2EHL/3ToyHG24GBFzhdk9l3oQ3zimOZduk
+# mVzv9aSmcjmU9Mn1OJ6aaecb+39CX8WU0nM97qlHqKxSX0ZVWdsC7AwwPSlPP9sq
+# UxkiZpdKewgQjIoG9nnNv8lpZZqH8yY/63OnRqT3S55svJJN9SxvZvCiKnI6vER2
+# SEyxJAWe1rUJrH1bZDE1WTUXHxPIOjXwgcTmSU8Hsb78I7OiSNw3siKXVIe6ilE8
+# Xq6jvFw67v7j6TqgYkp/1Xl80wh0OR7cZtFwGTtzuays2ceeWiW2paQbTGlJnfnC
+# dpprswnKSOGCFxNWggwsNTucqItewucCAwEAAaOCAZAwggGMMAkGA1UdEwQCMAAw
+# HwYDVR0jBBgwFoAUqew1FOtuZwUOxG0JDKByBiG0yi4wcQYIKwYBBQUHAQEEZTBj
+# MD4GCCsGAQUFBzAChjJodHRwOi8vY3J0LmhhcmljYS5nci9IQVJJQ0EtQ29kZVNp
+# Z25pbmctU3ViLVIxLmNlcjAhBggrBgEFBQcwAYYVaHR0cDovL29jc3AuaGFyaWNh
+# LmdyMGIGA1UdIARbMFkwCAYGZ4EMAQQBMAgGBgQAj3oBAjBDBg0rBgEEAYHPEQEB
+# AwICMDIwMAYIKwYBBQUHAgEWJGh0dHBzOi8vcmVwby5oYXJpY2EuZ3IvZG9jdW1l
+# bnRzL0NQUzATBgNVHSUEDDAKBggrBgEFBQcDAzBDBgNVHR8EPDA6MDigNqA0hjJo
+# dHRwOi8vY3JsLmhhcmljYS5nci9IQVJJQ0EtQ29kZVNpZ25pbmctU3ViLVIxLmNy
+# bDAdBgNVHQ4EFgQUoBsMLYoDDmZ21Lta4WBeDoVnbDYwDgYDVR0PAQH/BAQDAgeA
+# MA0GCSqGSIb3DQEBCwUAA4ICAQCXrQoZs4nsKGHzeEjnaWZSdMLqVcEzVTg9c/nq
+# 9Rk+NokzU4RbgQFHXxNds8T5VxkYw3yEttowxnihzFCOrTlUvcdZz6rNTvCvssWU
+# HzEEv3z9YrE6ztYpGPbYrHBabeMafqZ8gUVaTaB449RmlztB/sR53BLXGUGusUNS
+# QOYePvva18gmBwFIt9tOtFpyq4FUQHwnlUTJmVTHOBjGYQSIdHIBlMc6YUq1FNJB
+# okFv9/XeEGp58k7FgSxKxTPnDtG7Kj5kCBMMGIGgyNygfonD6mYlojWt5uzbSj5o
+# LqgSaP1AzibOa/AjPSKkPv5nvKg7HVPJO2i7xUfsc998bQyx68lJF7F9j77EQqB5
+# QQu3t5Q0kjhRW4WzED0yM+ifAFrY9bjTNXsD0Rzsw4/uFN67FEzV3yYTA4ZDqWIS
+# 3AkKU7or0lo2byDLCY0q+WSFXHItgHt6nP7eZqixEVCHWBbzq7C5ZWHEn9X53R2r
+# xtYJxB43O+samQ6cWax8aX8jPGUb0i5IT6LNZ0rWHWu1l4hsTZQOIqb+uDfTZDt7
+# RNVyyrYv9y+J5iWQ5u9GdMfI6JwjEXmW4cFaM88s3NMAAw2GoGo870aHobhU7pkV
+# EIHxxqiuojQzxr3GCNhUBAPxJ/IECBjO1G7L9hIlB/uJiTQQOp5gXijpVHeuyKCo
+# F5QVDzGCFNAwghTMAgEBMHwwaDELMAkGA1UEBhMCR1IxNzA1BgNVBAoMLkhlbGxl
+# bmljIEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExIDAeBgNV
+# BAMMF0hBUklDQSBDb2RlIFNpZ25pbmcgUlNBAhAcOi6pU1sj12H693FwF6LvMA0G
+# CWCGSAFlAwQCAQUAoIHGMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC8rviK8g56
+# CCR9Ca3VgDUuOZ2VCMIIbxoEadmhUIM1gTBaBgorBgEEAYI3AgEMMUwwSqAagBgA
+# UwBoAG8AcgB0AGMAdQB0AGUAcgBpAGWhLIAqaHR0cHM6Ly9naXRodWIuY29tL0Zy
+# ZWVuaXRpYWwvU2hvcnRjdXRlcmllMA0GCSqGSIb3DQEBAQUABIICAC1XDcS7EGvj
+# p6HkZZAefi3E2ArqexSEfBYaZqWGUSs2/8Ycb1FWblBSL7/Luo6gAeh48qqYoUmZ
+# ytuv4ttJsD4fy6Xt3d2ga0DiXuDUNbWzNX+YHQmtzuLxp7eI4yQCHju7hN/4enUz
+# AeyPUoOI9ND1rhgQ9lhZlBldiqS2W93f/EshUjbANh+fPNN1JB6wA19/cb+2HgC/
+# KvT+HmILAb3bqBUNGtXFiVCabXlGFISiviLlAGe/oX70GMuWrELpOvSEz3wIKSQZ
+# jXggoZIsftAg7d0/9X6xr1HLUv8s2Pz6RwBHHPrlrX5wQw1DUvfwLukPJwnmEqw1
+# G0cSoiH8ezqXHpo/d8uLqxdzz0X2smoCFq8rW4SE3zZkhVH7mJXJFM3+dJkVBZwF
+# buFTWDSpqr/2xrefqTG9BavA3a1bhsaa9iA58CJg7MMrbCtVgPizTShtdQbVU7Gb
+# eWmTI+iAAdOtzYTGHiX91vI7g4JJizDFrtcALL9DVSrUEoySt0gdVuPz5JZYFtFe
+# 87toSKAt9C0fAq83REcZymLY3jDw3qhD6RbCafGGs8QqAdbCN5OucYXOzt8opvNv
+# VKm9GeZJ3VuzrOIfI9yVIz5OqVPnY07tfQoH4K+dvuDphhnIzSc2YKo4HgvdoGnW
+# YHnMJv4KrJKPLGeFukBvdR9tbVpBccoEoYIRXDCCEVgGCisGAQQBgjcDAwExghFI
+# MIIRRAYJKoZIhvcNAQcCoIIRNTCCETECAQMxDTALBglghkgBZQMEAgEwcQYLKoZI
+# hvcNAQkQAQSgYgRgMF4CAQEGBmeBDAEEAjAxMA0GCWCGSAFlAwQCAQUABCAkenJN
+# hapCUkLL7STM57amgsBki6Q8LcsChiAfd08/+wIIbC+lBUydCkUYDzIwMjYxMjI3
+# MDIzMjM2WjADAgEBoIINBTCCBhkwggQBoAMCAQICEH+nfTJ4vPKFqubyhlDsrHIw
+# DQYJKoZIhvcNAQELBQAwdjELMAkGA1UEBhMCR1IxNzA1BgNVBAoMLkhlbGxlbmlj
+# IEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExLjAsBgNVBAMM
+# JUhBUklDQSBUaW1lLXN0YW1waW5nIENlcnRpZmljYXRlcyBSU0EwHhcNMjYxMTEx
+# MTE0MDQzWhcNMzYwNTEwMTEyNzU0WjBNMQswCQYDVQQGEwJHUjEPMA0GA1UECgwG
+# SEFSSUNBMS0wKwYDVQQDDCRIQVJJQ0EgVGltZS1TdGFtcGluZyBVbml0IDIwMjYg
+# UlNBIDIwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQC8hdtJqwdHmtmz
+# 32SefCO+WkputtFqJwMZdc0L5zeMn27mgNVgeLidb4eBY3QQLvNjPIR+Z2x7dd5w
+# JfkdJTZ19MkJTxNmZVas97bA9GvHhRwgFrYY6m034qREZt9gRU6kdst5BSCThTY/
+# xhE0Iuh3cWhks98TI56q/7nwd+Q+hxKFeSy7WbG9jHDWpsKE+WIJfmyNY+y/45ZN
+# nN5StqXYGkm5D1XwmGchIxVBJeB01qWK+8kdxq0xkrpJO1ZmjYJdORiDSCicRqVw
+# dHiMUdupQN/fOLHasfxao4GXpQ71+l1pzWNC1GxzypBZER3tC6XUh+qQ7Dh5gjPD
+# jLeCbd8iqm2VOhEalP97QbD8zhysPM0826kMb+eY1octyhEcZfNtIdYzTghk3FhW
+# PW/GrM322KKqXVg6XhgJhgIq0N0NMIO9C4Sdj+aPN3pnkKW+bbi3zagf2PMBfnra
+# yPtOFIRh0qXYkfiDhFAt1E8AedMnmoSAfy9CQeAexQwsCymQcpsCAwEAAaOCAUow
+# ggFGMB8GA1UdIwQYMBaAFF2V/geeu/wXywgl/aN3t3YZrYISMEYGCCsGAQUFBwEB
+# BDowODA2BggrBgEFBQcwAoYqaHR0cDovL2NydC5oYXJpY2EuZ3IvSEFSSUNBLVRT
+# QS1TdWItUjEuY2VyMFcGA1UdIARQME4wCAYGZ4EMAQQCMEIGDCsGAQQBgc8RAQEG
+# AzAyMDAGCCsGAQUFBwIBFiRodHRwczovL3JlcG8uaGFyaWNhLmdyL2RvY3VtZW50
+# cy9DUFMwFgYDVR0lAQH/BAwwCgYIKwYBBQUHAwgwOwYDVR0fBDQwMjAwoC6gLIYq
+# aHR0cDovL2NybC5oYXJpY2EuZ3IvSEFSSUNBLVRTQS1TdWItUjEuY3JsMB0GA1Ud
+# DgQWBBRLsoQkmg9XUCCD9J/TaP80qaSLcTAOBgNVHQ8BAf8EBAMCB4AwDQYJKoZI
+# hvcNAQELBQADggIBABn2icD8Vfp7DIR+oDxeQNyRh4qyBCYkwALXQQuDZij908el
+# 4tF00WUaraAabwh6Olhc91gLlBtBW4jpiW9umue3KkPCEMmcRxDJ1FnVXxvYN3XE
+# hhbARATdcwZ9ncRXYXf7Y7yB13HvImf0XQ/7kN6fKvPivCbRzkqhWpGXKkeCpIVa
+# 2hWMwMCVLMTl04Tduv+IGKKi8gZZqt4KszWdG2Lf/qqlC/L4HHth6H3LnZERyDpr
+# zyG+6C6kqdeEHcDRZ4fmpCTSPPihbf4x3qB4ZP6eYoco3/OZXM96PuCa6YmsnBmJ
+# lR0j81DJagxQZBfDefnwfGpQdjgeDx3yPeiMt7T62XRd+oKBBXV8xhBXTXYAep5M
+# OONXV5SmTlED9XUzH1CS/w9YDVE5stSYbolWvI02U2JEikTGZfdBOA5H5uKEq7o/
+# vSlP7ldOKMgN3vkRsjbEy0AFzC5LAM6hi8tWoVFgyvwTeNfynsZBlbltLEUgbEnt
+# 6ekj/J5hannvDNUr90j52HOW2rThAQikIBs/g2Yw0QRnB5LiTZmcqfs72j89GqNX
+# Z6IeYBB32JGajH/6WLF1cJa5i/gXt0QH8DvRtm2sEiLpu+d5nB9g51tTbZ3enIlJ
+# bXgDojPOPNAWckV/lr1huYu0AF/x1YSzPhmnSrKr2Yes4CqNvlngph6U1xLpMIIG
+# 5DCCBMygAwIBAgIQSzmpO/63ZRkOww2gji0xLjANBgkqhkiG9w0BAQsFADB1MQsw
+# CQYDVQQGEwJHUjE3MDUGA1UECgwuSGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2Vh
+# cmNoIEluc3RpdHV0aW9ucyBDQTEtMCsGA1UEAwwkSEFSSUNBIENvZGUgU2lnbmlu
+# ZyBSU0EgUm9vdCBDQSAyMDIxMB4XDTIxMDUxNDExMjc1NVoXDTM2MDUxMDExMjc1
+# NFowdjELMAkGA1UEBhMCR1IxNzA1BgNVBAoMLkhlbGxlbmljIEFjYWRlbWljIGFu
+# ZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExLjAsBgNVBAMMJUhBUklDQSBUaW1l
+# LXN0YW1waW5nIENlcnRpZmljYXRlcyBSU0EwggIiMA0GCSqGSIb3DQEBAQUAA4IC
+# DwAwggIKAoICAQCKz/XBOrlXYfZ8JSpxQxfb+ZawuTkZj/45aK7Zs4Dq++AGV/Yj
+# mIv72GXEsN1/GHVqnkzihfGlHCKKn6ZSEkdQ154gYPne4dH7NtDqGrbb87sHjOZ8
+# Yh//HK8d0NrPu93CNbaUPUySJNwlRZonGzdGcPlMQDFgm5WGxDfI2dGAjGE83xqK
+# 8WW7o9WvQavyBlOwMY0Rp/0popy4dIKOgYXCgZ0oljSvEBq6asfsq1kfS/XBmhtZ
+# LoEB7ApwItLC5cHABdMwTGwKvH84B3zAZ+yVBspaIQutkokDic17o84rOToAyRdF
+# 7sirjW4io4GXGjFkrP31Z/oQB/W+foW7QvDvXY6yCMxLJGmi0GEk8GeqVqM4/aZa
+# V8JR5NKhQyi+2L62wRqode+ANlWEBMDnKOwUF7AjKZrw6bFwBmB3pV0Dxu7H7wNG
+# 5jm3i9v9lFRdmuZJ2vimmrfiv1HJjxQWpGcwVVQt0dmd+1ybqY2/XV5mcjXwM+gR
+# gaq0UXmgyGGgh+VvUB3ICakIUl8u6UorrhsRsIHe3we93DeHBdDyUxcxcFz5liPS
+# qtPcJrc5timcz0dl5LohXCBqgW8XYupJeIt48wnS8hdm+ETrTsvrnTvFDojRNBXk
+# niRkQQxlVf6TwI8IRyw2HcHAddVMXmtba8y8qe3Ew3j8fWgiYwfEyXSb/QIDAQAB
+# o4IBbTCCAWkwEgYDVR0TAQH/BAgwBgEB/wIBADAfBgNVHSMEGDAWgBS0ZBZI6Pxa
+# SzMpieuZQLkgtPZhGjBcBggrBgEFBQcBAQRQME4wTAYIKwYBBQUHMAKGQGh0dHA6
+# Ly9yZXBvLmhhcmljYS5nci9jZXJ0cy9IQVJJQ0EtQ29kZVNpZ25pbmctUm9vdC0y
+# MDIxLVJTQS5jZXIwRAYDVR0gBD0wOzA5BgRVHSAAMDEwLwYIKwYBBQUHAgEWI2h0
+# dHA6Ly9yZXBvLmhhcmljYS5nci9kb2N1bWVudHMvQ1BTMBMGA1UdJQQMMAoGCCsG
+# AQUFBwMIMEoGA1UdHwRDMEEwP6A9oDuGOWh0dHA6Ly9jcmwuaGFyaWNhLmdyL0hB
+# UklDQS1Db2RlU2lnbmluZy1Sb290LTIwMjEtUlNBLmNybDAdBgNVHQ4EFgQUXZX+
+# B567/BfLCCX9o3e3dhmtghIwDgYDVR0PAQH/BAQDAgGGMA0GCSqGSIb3DQEBCwUA
+# A4ICAQCDQGQzlyyJ4XaNkdtl7pE2Pq4mw18kLuScMv3YZ2/mehQf2/iCvebREVYM
+# sWmuU3LGQHXX4dlZve2dtkS3mxzgit4SRfbBoTBZuVs6XRUwkZzZbpW3FoV0diJU
+# jvfeBoQkMYJMKsZqa4cootdpYnDTjhnDAZJHw94sm9eVGYW7BjaZ+9yjrrL71kQW
+# mTGzPdBXXeF0o1IwRu/X5xcqpgWXW77VaIqDztmW17lOcajiQASr6/OJWFGTfLG+
+# sxXADUK4qhmf9V9XyEooblMKrjKPMXgH4afRgNJd4mVpLHk2pb9Z9Y3pfzNxfszx
+# EWlSg+N0fx5CkEoY6CbA4IBVzrpI+6LvsOQgu+eaCv5RsfMiaDF9f9+DBEeJQWno
+# GurLIbuRSSxPl2FknnqblhOYRr1AfKS5FVdsQ/WaceyiEcX6rYU5op3s5YqaJb6s
+# 4INI7AExkoJSTchXP5cpQC7ZSh1j5JR3p4CzfKC0t3gAUuBs6hIGLZ8f5M5mpSYU
+# I4XcPbsdozhe0hDzBBNG17r8C6q4AurDn9C0FRsD6zbDdfv+K4uUm6SNdGpRzYE9
+# 0jNR/aAT37+sGkumiq8LKFCdsJigOz4nciw5Kn223VBjmaKhGftPMISh+4cTN5GF
+# s9dLevw7zBKrqXqITL6+6uvN1OjqDRomDUixQZdtjZtUj0yqHjGCA58wggObAgEB
+# MIGKMHYxCzAJBgNVBAYTAkdSMTcwNQYDVQQKDC5IZWxsZW5pYyBBY2FkZW1pYyBh
+# bmQgUmVzZWFyY2ggSW5zdGl0dXRpb25zIENBMS4wLAYDVQQDDCVIQVJJQ0EgVGlt
+# ZS1zdGFtcGluZyBDZXJ0aWZpY2F0ZXMgUlNBAhB/p30yeLzyharm8oZQ7KxyMAsG
+# CWCGSAFlAwQCAaCCAWcwGgYJKoZIhvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqG
+# SIb3DQEJBTEPFw0yNjEyMjcwMjMyMzZaMCsGCSqGSIb3DQEJNDEeMBwwCwYJYIZI
+# AWUDBAIBoQ0GCSqGSIb3DQEBCwUAMC8GCSqGSIb3DQEJBDEiBCB1epd3q1RKlLsO
+# JPjaqIhLvBRtwh3qRUhzZCfrmiPNdTCBzAYLKoZIhvcNAQkQAi8xgbwwgbkwgbYw
+# gbMEIJGaUpz2Th4l64tA5uL2tMuy1MiiWz9SIy0WkmhnieGTMIGOMHqkeDB2MQsw
+# CQYDVQQGEwJHUjE3MDUGA1UECgwuSGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2Vh
+# cmNoIEluc3RpdHV0aW9ucyBDQTEuMCwGA1UEAwwlSEFSSUNBIFRpbWUtc3RhbXBp
+# bmcgQ2VydGlmaWNhdGVzIFJTQQIQf6d9Mni88oWq5vKGUOyscjANBgkqhkiG9w0B
+# AQsFAASCAYB2gCvkhj0yuj5rTT57COjbgPbO+kcX2RwlPKPJ2WEnuCt4ibuiwfjc
+# 3fWO1VXcwcs7G0aba/OqeX9IzKvRptehsRmSoAzqesqVhZEaNUfj9jtIQks+XZz3
+# 8EUc+og0PWlQrcJ9SHGZHFJbgqnqhkWl6g+bwm0Wj6jb6//TqZJ4SIIIsEJ8IlKB
+# DeiboLKI6Wie74r2GmqTA9myCBAWNs69wgxNKPbhOLwM2BTCw2OqcAcC2na3cXJU
+# /MZVb2odvDeDa4hFE3wqmw+d7VaqW8z9mfxWD0hJ3AfLRStAJ5U9rdKznK+QU3Wc
+# XLQcUO4cHJMjltiLoKDsZ+KPzuKXm25PtSH9D5M9j3vkZ8Y2f1+AwYhE9KhBk99k
+# CHJWSVxU35bR7e4dQyRDTONg3uLDFl52iRChKhZPYyksUqYZYVg5MmH/i6GoppUY
+# DWHsH7a14vRKCYnihKCuvzc7+sq+1vpcVHjHe2ppKLOdbH4EJ1+4ZtCCKgt/p8ub
+# j+Cj3EOUzd4=
+# SIG # End signature block

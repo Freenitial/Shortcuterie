@@ -132,7 +132,7 @@ Offset    Size       Field
 12        4 bytes    Absolute offset to image data
 ```
 
-Shortcuterie generates all 7 standard sizes (16, 24, 32, 48, 64, 128, 256px) as **PNG-compressed** entries inside the ICO container. This is the modern ICO format supported since Windows Vista. Older BMP-based entries would also work but are significantly larger. An image that is not square keeps its proportions, centred on a transparent square.
+Shortcuterie generates all 7 standard sizes (16, 24, 32, 48, 64, 128, 256px) as **PNG-compressed** entries inside the ICO container. This is the modern ICO format supported since Windows Vista. Older BMP-based entries would also work but are significantly larger. An image that is not square keeps its proportions, centred on a transparent square; its edges stay sharp, as the image is continued past them while it is resized.
 
 An existing ICO - a `.ico` file, or the Base64 of one, such as the icon imported from a shortcut - is embedded as it is, keeping every size it was drawn at.
 
@@ -160,7 +160,7 @@ Each 14-byte GRPICONDIRENTRY contains `width`, `height`, and a resource ID that 
 
 A negative index is a resource ID (`shell32.dll,-16`): its group is found by that ID in the same table, with every native size up to 256px.
 
-When PE table reading fails (access denied, corrupted resources), `BuildFromExecutableEx` falls back to probing `PrivateExtractIcons` at the standard sizes from 16 to 256px, stopping at the first upscaled duplicate.
+When the PE table gives no size (a 16-bit program, unreadable resources), the icon is taken at the standard sizes up to 48px.
 
 ### Multi-Source Build Pipeline
 
@@ -170,8 +170,7 @@ When PE table reading fails (access denied, corrupted resources), `BuildFromExec
 | .ico file | - | Kept as it is (every size it was drawn at) |
 | Base64 string | `BuildFromBase64` | Decode → an ICO is kept as it is, another image goes to `BuildFromBitmap` |
 | Executable (PE) | `BuildFromExecutable` | Read PE resource table → extract each native size → assemble ICO |
-| Executable (fallback) | `BuildFromExecutableEx` | Probe PrivateExtractIcons from 16 to 256px → assemble ICO |
-| Shell item (UWP/CLSID) | PIDL → SHGetImageList | Extract JUMBO bitmap from system image list → `BuildFromBitmap` |
+| Shell item (UWP/CLSID) | PIDL → SHGetImageList | Extract JUMBO bitmap from system image list (the 48px one when the icon has no larger version) → `BuildFromBitmap` |
 
 ---
 
@@ -214,15 +213,17 @@ link.SetWorkingDirectory(workDir);   // Start-in directory
 ((IPersistFile)link).Save(lnkPath, true);  // Serialize to disk
 ```
 
-For existing shortcuts (`UpdateIconOnly`), the approach is:
+`IPersistFile::Save` rewrites the entire file, which destroys any existing ADS. A shortcut is therefore made in a temporary folder, and its content written at its final place:
 
 ```csharp
-((IPersistFile)link).Load(lnkPath, 0);          // Deserialize
-link.SetIconLocation(lnkPath + ":icon-XXXXXXXX.ico", 0); // Overwrite icon only
-((IPersistFile)link).Save(lnkPath, true);        // Re-serialize
+((IPersistFile)link).Load(lnkPath, STGM_READWRITE);        // Deserialize
+link.SetRelativePath(finalPath, 0);                         // The target, seen from the final place
+link.SetIconLocation(finalPath + ":icon-XXXXXXXX.ico", 0);  // Its own stream there
+((IPersistFile)link).Save(temporaryPath, false);            // Serialize elsewhere
+WriteInPlace(finalPath, File.ReadAllBytes(temporaryPath));  // Same file, new content
 ```
 
-This preserves target, arguments, working directory, hotkey, window state - only the icon location field is mutated. However, `IPersistFile::Save` rewrites the entire file, which destroys any existing ADS. That's why the ADS icon must be re-written *after* every `Save` call.
+An existing shortcut that is updated keeps its position on the desktop, its other streams and its taskbar pin, and what Shortcuterie does not show: shortcut key, window state and *Run as administrator*. When anything fails on the way, its previous content is written back.
 
 ### AppUserModelID (AUMID)
 
@@ -337,14 +338,16 @@ Refer to this project : https://github.com/Freenitial/Pin-Taskbar
 |---------|----------|
 | **Non-NTFS drive (FAT, Cloud...)** | ADS exists on NTFS and ReFS only. On FAT, exFAT and some cloud folders the icon is silently stripped when copying. Shortcuterie probes the destination folder with a test write before creation and warns the user. |
 | **Copy to ZIP/archive** | ADS is stripped by all archive formats. The .lnk becomes icon-less. |
-| **IPersistFile::Save destroys ADS** | Every COM save rewrites the default stream, which erases any existing ADS. Shortcuterie always writes the ADS *after* saving the .lnk. When only a property of an existing shortcut changes, the shortcut is saved to another file whose content is then written over it in place, which keeps its streams. |
+| **IPersistFile::Save destroys ADS** | Every COM save rewrites the file, which erases any existing ADS. A shortcut is saved to a temporary file, whose content is then written over the existing one in place, which keeps its streams. |
 | **Icon cache** | Explorer caches icons by location. Each icon is stored under a name derived from its content, so an updated icon has a new location and shows at once. |
 | **Explorer Properties dialog** | Shows the self-referencing `file.lnk:icon-XXXXXXXX.ico` path in the icon field. Functional but looks unusual to users. |
 | **Field lengths** | A shortcut keeps at most 259 characters of target, working directory and icon location, and 260 of comment. Shortcuterie enforces these limits; an embedded icon's location (shortcut path + `:icon-XXXXXXXX.ico`) caps the shortcut path at 241 characters. |
 | **Target + Args > 259 chars** | Explorer's property sheet truncates the combined string, making it uneditable via Properties. The shortcut itself works fine - `CreateProcess` supports 32,767 chars. |
 | **Negative icon resource IDs** | Some icon references use resource IDs (negative integers) instead of sequential indices. They are read from the PE resource table by their ID, with every native size. |
 | **URL shortcuts (.url)** | Written and read through Windows' Internet Shortcut object, which keeps characters outside the ANSI code page in the file's Unicode section. The rest of the file is read in the system's ANSI code page. A .url references its icon file, so only an .ico, .exe or .dll can be its icon. |
-| **PowerShell versions** | Runs on Windows PowerShell 2.0 to 5.1 and on PowerShell 7. The launcher uses Windows PowerShell, else PowerShell 7. On PowerShell 7 (.NET), the C# code is compiled against .NET's reference assemblies and the Windows Forms assemblies. |
+| **PowerShell versions** | Runs on Windows PowerShell 2.0 to 5.1 and on PowerShell 7. The launcher uses Windows PowerShell, of the system's own architecture even when a 32-bit program starts it, else PowerShell 7. On PowerShell 7 (.NET), the C# code is compiled against .NET's reference assemblies and the Windows Forms assemblies. |
+| **Web addresses in the taskbar** | A pinned address opens in the default browser, and shows its icon unless another one is chosen. |
+| **Store apps** | A shortcut to a Store app is read back as `shell:AppsFolder\<AUMID>`, so it can be edited and written again. |
 | **Elevated processes (admin)** | UIPI blocks OLE drag-drop from non-elevated Explorer. Shortcuterie falls back to `WM_DROPFILES` via `ChangeWindowMessageFilterEx`. |
 
 ---
