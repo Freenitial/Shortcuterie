@@ -70,14 +70,14 @@
         "20,42,390,24,$hw,[IntPtr]::Zero,[IntPtr]::Zero,[IntPtr]::Zero);" ^
         ^
         %= PowerShell self-read, skipping batch part =% ^
-        "$batFile=$env:SHORTCUTERIE_BAT;& ([ScriptBlock]::Create([IO.File]::ReadAllText($batFile)))"
-    exit /b
+        "$batFile=$env:SHORTCUTERIE_BAT;& ([ScriptBlock]::Create([IO.File]::ReadAllText($batFile)))" & exit /b
+    :: On the same line : this file may be another version by then, and cmd.exe would read on in it
 #>
 
 #region -- VERSION & PATHS -
 
 $script:AppName       = "Shortcuterie"
-$script:Version       = [version]"1.5"
+$script:Version       = [version]"1.6"
 
 # ---- Remaining functions for Invoke-LoadingPump + updates ----
 $t=$d.DefineType('E','Public,Class')
@@ -150,6 +150,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32.SafeHandles;
 
@@ -442,6 +443,7 @@ public class ShortcutData
 {
     public string TargetPath, Arguments, WorkingDirectory, ShellPath, Description, AppId, IconPath;
     public int IconIndex;
+    public bool RunAsAdministrator;
 }
 
 // -- Shortcuts (.lnk, .url) and items of the shell --
@@ -476,6 +478,15 @@ public static class ShortcutHelper
         void GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
         void SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv); void Commit();
     }
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IQueryAssociations ppv);
+    }
+    [ComImport, Guid("C46CA590-3C3F-11D2-BEE6-0000F805CA57"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IQueryAssociations {
+        void Init(uint flags, [MarshalAs(UnmanagedType.LPWStr)] string pszAssoc, IntPtr hkProgid, IntPtr hwnd);
+        [PreserveSig] int GetString(uint flags, int str, [MarshalAs(UnmanagedType.LPWStr)] string pszExtra, IntPtr pszOut, ref uint pcchOut);
+    }
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
     private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
     [StructLayout(LayoutKind.Sequential)]
@@ -483,6 +494,7 @@ public static class ShortcutHelper
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")] private class ShellLink { }
     private const ushort VT_LPWSTR = 31;
     private const uint SLDF_RUNAS_USER = 0x2000;
+    private const int ASSOCSTR_COMMAND = 1, ASSOCSTR_DELEGATEEXECUTE = 18;
     private const uint SIGDN_NORMALDISPLAY = 0, SIGDN_DESKTOPABSOLUTEPARSING = 0x80028000;
     private const string AppsFolder = "shell:AppsFolder\\";
 
@@ -494,6 +506,10 @@ public static class ShortcutHelper
     private static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdnName, out IntPtr ppszName);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+    [DllImport("shell32.dll", PreserveSig = false)]
+    private static extern void SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int AssocQueryStringW(uint flags, int str, string pszAssoc, string pszExtra, IntPtr pszOut, ref uint pcchOut);
 
     // -- Items of the shell --
     private static IntPtr ParseName(string name)
@@ -558,9 +574,17 @@ public static class ShortcutHelper
         if (!string.IsNullOrEmpty(data.WorkingDirectory)) link.SetWorkingDirectory(data.WorkingDirectory);
         if (!string.IsNullOrEmpty(data.IconPath)) link.SetIconLocation(data.IconPath, data.IconIndex);
         link.SetDescription(data.Description == null ? "" : data.Description);
+        if (data.RunAsAdministrator) AddFlags(link, SLDF_RUNAS_USER);
         ApplyAppId(link, data.AppId);
         ((IPersistFile)link).Save(lnkPath, true);
     }
+    private static uint GetFlags(IShellLink link)
+    {
+        uint flags;
+        ((IShellLinkDataList)link).GetFlags(out flags);
+        return flags;
+    }
+    private static void AddFlags(IShellLink link, uint flags) { ((IShellLinkDataList)link).SetFlags(GetFlags(link) | flags); }
     private static PROPERTYKEY AppUserModelIdKey()
     {
         PROPERTYKEY key = new PROPERTYKEY();
@@ -616,21 +640,19 @@ public static class ShortcutHelper
         SaveInPlace(link, lnkPath);
     }
     // Gives a shortcut what its user set on another one that Shortcuterie does not show : shortcut
-    // key, window state, "Run as administrator"
-    public static void CopySettings(string fromLnkPath, string toLnkPath)
+    // key and window state, with "Run as administrator" when asked
+    public static void CopySettings(string fromLnkPath, string toLnkPath, bool administratorToo)
     {
         IShellLink from = Load(fromLnkPath, 0);
-        short hotkey; int showCommand; uint flags;
+        short hotkey; int showCommand;
         from.GetHotkey(out hotkey);
         from.GetShowCmd(out showCommand);
-        ((IShellLinkDataList)from).GetFlags(out flags);
-        bool runAsAdministrator = (flags & SLDF_RUNAS_USER) != 0;
+        bool runAsAdministrator = administratorToo && (GetFlags(from) & SLDF_RUNAS_USER) != 0;
         if (hotkey == 0 && showCommand == 1 && !runAsAdministrator) return;
         IShellLink to = Load(toLnkPath, 2);
         to.SetHotkey(hotkey);
         to.SetShowCmd(showCommand);
-        ((IShellLinkDataList)to).GetFlags(out flags);
-        if (runAsAdministrator) ((IShellLinkDataList)to).SetFlags(flags | SLDF_RUNAS_USER);
+        if (runAsAdministrator) AddFlags(to, SLDF_RUNAS_USER);
         SaveInPlace(to, toLnkPath);
     }
 
@@ -680,6 +702,49 @@ public static class ShortcutHelper
         store.GetValue(ref key, out value);
         if (value.vt != VT_LPWSTR || value.pwszVal == IntPtr.Zero) return null;
         try { return Marshal.PtrToStringUni(value.pwszVal); } finally { Marshal.FreeCoTaskMem(value.pwszVal); }
+    }
+    public static bool GetRunAsAdministrator(string lnkPath) { return (GetFlags(Load(lnkPath, 0)) & SLDF_RUNAS_USER) != 0; }
+    // True when Windows can run a target as administrator : its type, or the item of the shell
+    // itself, has a command for it. Without one, Windows starts the target as usual.
+    public static bool CanRunAsAdministrator(string target, bool isShellPath)
+    {
+        uint length = 0;
+        if (!isShellPath)
+        {
+            string extension;
+            try
+            {
+                string path = Environment.ExpandEnvironmentVariables(target);
+                if (path.IndexOf('\\') < 0 && Path.GetExtension(path).Length == 0)
+                {
+                    // A command ("cmd") : the program a shortcut finds under that name
+                    IShellLink link = (IShellLink)new ShellLink();
+                    StringBuilder found = new StringBuilder(260);
+                    link.SetPath(path);
+                    link.GetPath(found, found.Capacity, IntPtr.Zero, 0);
+                    path = found.ToString();
+                }
+                extension = Path.GetExtension(path);
+            }
+            catch (ArgumentException) { return false; }
+            catch (COMException) { return false; }
+            return extension.Length > 1 && AssocQueryStringW(0, ASSOCSTR_COMMAND, extension, "runas", IntPtr.Zero, ref length) >= 0;
+        }
+        IntPtr pidl = ParseShellPath(target);
+        if (pidl == IntPtr.Zero) return false;
+        try
+        {
+            IShellItem item;
+            IQueryAssociations associations;
+            Guid itemId = typeof(IShellItem).GUID, associationsId = typeof(IQueryAssociations).GUID;
+            Guid uiObject = new Guid("3981E225-F559-11D3-8E3A-00C04F6837D5");   // BHID_SFUIObject
+            SHCreateItemFromIDList(pidl, ref itemId, out item);
+            return item.BindToHandler(IntPtr.Zero, ref uiObject, ref associationsId, out associations) == 0 &&
+                (associations.GetString(0, ASSOCSTR_COMMAND, "runas", IntPtr.Zero, ref length) >= 0 ||
+                 associations.GetString(0, ASSOCSTR_DELEGATEEXECUTE, "runas", IntPtr.Zero, ref length) >= 0);
+        }
+        catch (COMException) { return false; }
+        finally { Marshal.FreeCoTaskMem(pidl); }
     }
     // ID list of what a shortcut points to, freed by the caller; zero when it points to nothing
     public static IntPtr GetIdList(string lnkPath)
@@ -738,6 +803,90 @@ public static class ShortcutHelper
     {
         try { return Encoding.GetEncoding((int)GetACP()); }
         catch { return Encoding.Default; }
+    }
+}
+
+// ==== LATEST RELEASE ====
+
+// -- What an update needs : the latest release of a GitHub repository, and its file --
+// Asked through Windows' own HTTP client, which has the connection settings of the user.
+public static class UpdateHelper
+{
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr WinHttpOpen(string pszAgentW, uint dwAccessType, string pszProxyW, string pszProxyBypassW, uint dwFlags);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr WinHttpConnect(IntPtr hSession, string pswzServerName, ushort nServerPort, uint dwReserved);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr WinHttpOpenRequest(IntPtr hConnect, string pwszVerb, string pwszObjectName, string pwszVersion, string pwszReferrer, IntPtr ppwszAcceptTypes, uint dwFlags);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpSetOption(IntPtr hInternet, uint dwOption, ref uint lpBuffer, uint dwBufferLength);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpSendRequest(IntPtr hRequest, IntPtr lpszHeaders, uint dwHeadersLength, IntPtr lpOptional, uint dwOptionalLength, uint dwTotalLength, IntPtr dwContext);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpReceiveResponse(IntPtr hRequest, IntPtr lpReserved);
+    [DllImport("winhttp.dll", CharSet = CharSet.Unicode)]
+    private static extern bool WinHttpQueryHeaders(IntPtr hRequest, uint dwInfoLevel, IntPtr pwszName, StringBuilder lpBuffer, ref uint lpdwBufferLength, IntPtr lpdwIndex);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpReadData(IntPtr hRequest, byte[] lpBuffer, uint dwNumberOfBytesToRead, out uint lpdwNumberOfBytesRead);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpCloseHandle(IntPtr hInternet);
+
+    // Gives the tag to the window, on its own thread, once known : the one its "releases/latest" page
+    // leads to. Nothing when it cannot be
+    public static void AskTag(string page, string agent, Control window, Action<string> received)
+    {
+        ThreadPool.QueueUserWorkItem(delegate(object unused)
+        {
+            string address = Request(new Uri(page), agent, null);
+            int tag = address.LastIndexOf("/releases/tag/", StringComparison.Ordinal);
+            if (tag >= 0) Give(window, received, address.Substring(tag + 14));
+        });
+    }
+    // Gives the file of this address to the window in the same way; null when it cannot be had
+    public static void Download(string address, string agent, Control window, Action<object> received)
+    {
+        ThreadPool.QueueUserWorkItem(delegate(object unused)
+        {
+            MemoryStream content = new MemoryStream();
+            Give(window, received, Request(new Uri(address), agent, content) == "200" ? content.ToArray() : null);
+        });
+    }
+    private static void Give(Control window, Delegate received, object value)
+    {
+        try { window.BeginInvoke(received, new object[] { value }); } catch (InvalidOperationException) { }   // the window is closed
+    }
+    // Whether a file is there; false as well when its drive or its server does not say within this time
+    public static bool IsFileThere(string path, int milliseconds)
+    {
+        bool found = false;
+        ManualResetEvent known = new ManualResetEvent(false);
+        ThreadPool.QueueUserWorkItem(delegate(object unused) { found = File.Exists(path); known.Set(); });
+        return known.WaitOne(milliseconds, false) && found;
+    }
+    // Without content, where the page leads to, "" when nowhere; else the status, "200" with the whole file in content
+    private static string Request(Uri page, string agent, Stream content)
+    {
+        IntPtr session = WinHttpOpen(agent, 4, null, null, 0), connection = IntPtr.Zero, request = IntPtr.Zero;   // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY...
+        if (session == IntPtr.Zero) session = WinHttpOpen(agent, 0, null, null, 0);                                // ...unknown before Windows 8.1
+        try
+        {
+            uint never = 0, length = 2048, read;
+            StringBuilder answer = new StringBuilder(1024);
+            if (session != IntPtr.Zero) connection = WinHttpConnect(session, page.Host, (ushort)page.Port, 0);
+            if (connection != IntPtr.Zero) request = WinHttpOpenRequest(connection, content == null ? "HEAD" : "GET", page.AbsolutePath, null, null, IntPtr.Zero, page.Scheme == "https" ? 0x00800000u : 0);   // WINHTTP_FLAG_SECURE
+            if (request == IntPtr.Zero || (content == null && !WinHttpSetOption(request, 88, ref never, 4)) ||     // WINHTTP_OPTION_REDIRECT_POLICY
+                !WinHttpSendRequest(request, IntPtr.Zero, 0, IntPtr.Zero, 0, 0, IntPtr.Zero) || !WinHttpReceiveResponse(request, IntPtr.Zero) ||
+                !WinHttpQueryHeaders(request, content == null ? 33u : 19u, IntPtr.Zero, answer, ref length, IntPtr.Zero)) return "";   // WINHTTP_QUERY_LOCATION, _STATUS_CODE
+            byte[] part = new byte[65536];
+            while (content != null)
+            {
+                if (!WinHttpReadData(request, part, (uint)part.Length, out read)) return "";
+                if (read == 0) break;
+                content.Write(part, 0, (int)read);
+            }
+            return answer.ToString();
+        }
+        finally { foreach (IntPtr handle in new IntPtr[] { request, connection, session }) if (handle != IntPtr.Zero) WinHttpCloseHandle(handle); }
     }
 }
 
@@ -1014,6 +1163,29 @@ public static class DarkMode
 public class DoubleBufferedPanel : Panel {
     public DoubleBufferedPanel() { DoubleBuffered = true;
         SetStyle(ControlStyles.AllPaintingInWmPaint|ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer,true); }
+}
+// Where the letters of a text come out once drawn : their shapes are moved to whole pixels
+public static class TextInk {
+    public static Rectangle Measure(string text, Font font, RectangleF area, StringFormat format, System.Drawing.Text.TextRenderingHint hint, int width, int height) {
+        int left = width, top = height, right = 0, bottom = 0;
+        using (Bitmap bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+            using (Graphics g = Graphics.FromImage(bitmap)) {
+                g.Clear(Color.White);
+                g.TextRenderingHint = hint;
+                g.DrawString(text, font, Brushes.Black, area, format);
+            }
+            BitmapData data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try {
+                for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+                    int pixel = Marshal.ReadInt32(data.Scan0, y * data.Stride + x * 4);
+                    if ((pixel & 0xFF) + (pixel >> 8 & 0xFF) + (pixel >> 16 & 0xFF) > 3 * 176) continue;   // white, or the blur around a letter
+                    left = Math.Min(left, x); right = Math.Max(right, x + 1); top = Math.Min(top, y); bottom = Math.Max(bottom, y + 1);
+                }
+            }
+            finally { bitmap.UnlockBits(data); }
+        }
+        return right > left ? Rectangle.FromLTRB(left, top, right, bottom) : Rectangle.Empty;
+    }
 }
 public class HitTestPassThrough : NativeWindow {
     const int WM_NCHITTEST=0x84, HTTRANSPARENT=-1;
@@ -1406,11 +1578,11 @@ public static class TaskbarPinHelper
     [DllImport("ole32.dll")]
     private static extern int CreateStreamOnHGlobal(IntPtr memory, bool deleteOnRelease, out IntPtr stream);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateMutexExW(IntPtr lpMutexAttributes, string lpName, uint dwFlags, uint dwDesiredAccess);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -1466,15 +1638,13 @@ public static class TaskbarPinHelper
     }
 
     // -- Items of the pin list --
-    // Extension blocks end an item : [size][version][signature][data][offset of the first block], the
-    // size counting that last WORD. The AppID of a pin is in a BEEF001D block, its data being [2][AppID\0].
     private static bool IsBlock(byte[] item, int pos)
     {
         if (pos + 8 > item.Length) return false;
         int size = BitConverter.ToUInt16(item, pos);
         return size >= 8 && pos + size <= item.Length && BitConverter.ToUInt16(item, pos + 6) == 0xBEEF;
     }
-    // Offset of the first block when the blocks run exactly to the end of the item, else 0
+    // Offset of the first block, else 0
     private static int FirstBlock(byte[] item)
     {
         if (item.Length < 12) return 0;
@@ -1492,9 +1662,7 @@ public static class TaskbarPinHelper
         return -1;
     }
     private static void Put16(byte[] data, int pos, int value) { data[pos] = (byte)value; data[pos + 1] = (byte)(value >> 8); }
-    // The item with its extension blocks back in one chain (an offset written outside its block goes
-    // back into it, a block repeated byte for byte is kept once); null when the chain is whole, or in
-    // a form unknown here.
+    // The item repaired; null when there is nothing to repair
     private static byte[] RepairItem(byte[] item)
     {
         int cb = item.Length;
@@ -1559,7 +1727,6 @@ public static class TaskbarPinHelper
     }
 
     // -- Entries of the pin list --
-    // [root folder : 0, the desktop, or a CSIDL][uint32 size][ID list relative to it]
     private static int LastItemOffset(byte[] entry)
     {
         int pos = 5, last = 0;
@@ -1572,7 +1739,7 @@ public static class TaskbarPinHelper
         }
         return last;
     }
-    // The last item of an entry, its extension blocks repaired when needed; null when there is none
+    // The last item of an entry, repaired when needed; null when there is none
     private static byte[] LastItem(byte[] entry, out bool repaired)
     {
         int last = LastItemOffset(entry);
@@ -1599,7 +1766,7 @@ public static class TaskbarPinHelper
         byte[] item = LastItem(entry, out repaired);
         return item == null ? "" : ItemAppId(item);
     }
-    // True for an entry Windows keeps for a pin it took off
+    // True for an entry that is no longer a pin
     public static bool IsRetiredEntry(byte[] entry)
     {
         bool repaired;
@@ -1635,8 +1802,7 @@ public static class TaskbarPinHelper
         }
         finally { Marshal.FreeCoTaskMem(pidl); }
     }
-    // Entry of a pinned shortcut, as Windows writes it : the User Pinned folder of whoever reads the
-    // list, then the path from it; the full path for a shortcut kept elsewhere
+    // Entry of a pinned shortcut
     public static byte[] CreateEntry(string lnkPath, string appId)
     {
         Guid folderId = new Guid("9E3995AB-1F9C-4F13-B827-48B24B6C7174");   // FOLDERID_UserPinned
@@ -1663,7 +1829,7 @@ public static class TaskbarPinHelper
         }
         finally { Marshal.FreeCoTaskMem(folder); Marshal.FreeCoTaskMem(shortcut); }
     }
-    // Record of an entry, as Windows makes it : [uint32 size][a link to the pinned item itself, serialized]
+    // Record of an entry
     public static byte[] CreateRecord(byte[] entry)
     {
         IntPtr pidl = EntryIdList(entry), link = IntPtr.Zero, dataList = IntPtr.Zero, persist = IntPtr.Zero, stream = IntPtr.Zero;
@@ -1698,14 +1864,14 @@ public static class TaskbarPinHelper
             Marshal.FreeCoTaskMem(pidl);
         }
     }
-    // True when a record has the form Windows writes
+    // True when a record is whole
     internal static bool IsWindowsRecord(byte[] record)
     {
         return record.Length >= 4 + 0x4C && BitConverter.ToUInt32(record, 4) == 0x4C && (BitConverter.ToUInt32(record, 24) & 0x00800001) == 0x00800001;
     }
 
     // -- AppIDs --
-    // The AppID Windows gives a shortcut, which the taskbar lists its pin under; "" when it gives none
+    // The AppID of a shortcut, "" for none
     public static string GetShortcutAppId(string lnkPath)
     {
         Guid iid = IID_IShellItem;
@@ -1725,9 +1891,7 @@ public static class TaskbarPinHelper
         }
         finally { Release(resolver, item); }
     }
-    // The AppID the item a shortcut points to has of its own (an application, the Control Panel), else
-    // its parsing name; the name shown completes one that is no full name (all the network
-    // connections have the same). "" when the shortcut points to nothing.
+    // The AppID of the item a shortcut points to, "" when it points to nothing
     public static string GetItemAppId(string lnkPath)
     {
         IntPtr pidl = ShortcutHelper.GetIdList(lnkPath), item = IntPtr.Zero, text;
@@ -1750,8 +1914,7 @@ public static class TaskbarPinHelper
         }
         finally { Release(item); Marshal.FreeCoTaskMem(pidl); }
     }
-    // The AppID of the application an execution alias starts (a file of
-    // %LOCALAPPDATA%\Microsoft\WindowsApps), read in the link it is; "" for any other file
+    // The AppID of the application an execution alias starts; "" for any other file
     public static string GetAliasAppId(string path)
     {
         using (SafeFileHandle handle = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))   // FILE_FLAG_OPEN_REPARSE_POINT
@@ -1766,7 +1929,7 @@ public static class TaskbarPinHelper
     }
 
     // -- The taskbar --
-    // Number of pins Windows reads in its list, from Windows 10 1809, -1 when it does not tell
+    // Number of pins, -1 when Windows does not tell
     public static int CountPinnedItems()
     {
         Guid cls = CLSID_TaskbandPin, iid = IID_IPinnedList3;
@@ -1782,14 +1945,30 @@ public static class TaskbarPinHelper
         }
         finally { Release(pins, pinnedList); }
     }
+    // The taskbar of Windows, or zero : another program can have one of its own
+    private static IntPtr FindPinnedItemsBand()
+    {
+        IntPtr taskbar = IntPtr.Zero, band = IntPtr.Zero;
+        while (band == IntPtr.Zero && (taskbar = FindWindowEx(IntPtr.Zero, taskbar, "Shell_TrayWnd", null)) != IntPtr.Zero)
+        {
+            IntPtr rebar = FindWindowEx(taskbar, IntPtr.Zero, "ReBarWindow32", null);
+            if (rebar != IntPtr.Zero) band = FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+        }
+        return band;
+    }
     // Tells the taskbar that its pin list changed
     public static void SendPinNotify()
     {
-        IntPtr rebar = FindWindowEx(FindWindow("Shell_TrayWnd", null), IntPtr.Zero, "ReBarWindow32", null);
-        IntPtr band = rebar == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+        IntPtr band = FindPinnedItemsBand();
         if (band != IntPtr.Zero) PostMessage(band, 0x446, IntPtr.Zero, IntPtr.Zero);
     }
-    // Makes the shell read a shortcut again : renamed to the same name, then updated
+    // Returns once the taskbar is up to date
+    public static void WaitForTaskbarReading()
+    {
+        IntPtr band = FindPinnedItemsBand(), answer;
+        if (band != IntPtr.Zero) SendMessageTimeout(band, 0x446, IntPtr.Zero, IntPtr.Zero, 0x000A, 5000, out answer);   // SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG
+    }
+    // Tells that a shortcut changed
     public static void NotifyShortcutChanged(string lnkPath)
     {
         IntPtr path = Marshal.StringToHGlobalUni(lnkPath);
@@ -1800,7 +1979,7 @@ public static class TaskbarPinHelper
         }
         finally { Marshal.FreeHGlobal(path); }
     }
-    // The mutex explorer.exe holds while it changes the pin list
+    // The mutex of the pin list
     private static IntPtr _mutexHandle = IntPtr.Zero;
     public static bool AcquirePinMutex(int timeoutMs)
     {
@@ -1826,8 +2005,7 @@ public static class TaskbarPinHelper
         for (int i = 0; i < leftLength; i++) if (left[i] != right[i]) return false;
         return true;
     }
-    // True when two shortcuts differ by the last access time of their target only (in the header, and
-    // in the BEEF0004 block of each item of the target's path)
+    // True when two shortcuts are the same but for when their target was last used
     public static bool IsSameShortcut(byte[] left, byte[] right)
     {
         if (left.Length != right.Length || left.Length < 0x4E || BitConverter.ToUInt32(left, 0) != 0x4C) return BytesEqual(left, right);
@@ -1845,11 +2023,11 @@ public static class TaskbarPinHelper
     }
 }
 
-// -- The pin list : its entries (Favorites, ended by 0xFF) and their records (FavoritesResolve), always as many --
+// -- The pin list : its entries and their records --
 public sealed class TaskbarPinList
 {
     private readonly List<byte[]> entries = new List<byte[]>(), records = new List<byte[]>();
-    // True when Favorites held something else than whole entries : those that could be read are kept, without their records
+    // True when the list read was not whole
     private bool wasDamaged;
     public bool WasDamaged { get { return wasDamaged; } }
 
@@ -1880,8 +2058,7 @@ public sealed class TaskbarPinList
         while (list.records.Count < list.entries.Count) list.records.Add(new byte[4]);
         return list;
     }
-    // End of the entry starting at pos, -1 when it is not a whole one. After a damaged part, only an
-    // entry starting with a folder of the desktop is one.
+    // End of the entry starting at pos, -1 when it is not a whole one
     private static int EntryEnd(byte[] favorites, int pos, bool rootOnly)
     {
         if (pos + 7 > favorites.Length) return -1;
@@ -1904,10 +2081,9 @@ public sealed class TaskbarPinList
     public int ActiveCount { get { int count = 0; for (int i = 0; i < entries.Count; i++) if (IsActive(i)) count++; return count; } }
     public byte[] GetEntry(int index) { return entries[index]; }
     public int Add(byte[] entry) { entries.Add(entry); records.Add(new byte[4]); return entries.Count - 1; }
-    // A repaired entry keeps its record, as it points to the same item; one that replaces another gets an empty record
     public void SetEntry(int index, byte[] entry, bool isRepaired) { entries[index] = entry; if (!isRepaired) records[index] = new byte[4]; }
     public void SetRecord(int index, byte[] record) { records[index] = record; }
-    // True for an active entry whose record is empty or, with anyForm false, not in the form Windows writes
+    // True for an active entry whose record has to be made
     public bool NeedsRecord(int index, bool anyForm)
     {
         return IsActive(index) && (records[index].Length == 4 || (!anyForm && !TaskbarPinHelper.IsWindowsRecord(records[index])));
@@ -2338,6 +2514,7 @@ function Show-ScaledDialog {
         $ratio = [float]$newScale / $script:OpenDialog.Scale
         Resize-OpenDialog $ratio $ratio
     })
+    $Dialog.Add_Load({ [DarkMode]::ApplyWindowFrame($this.Handle, $script:IsDarkMode) })
     try { [void]$Dialog.ShowDialog($form) }
     finally {
         $script:OpenDialog = $null
@@ -2520,6 +2697,7 @@ $script:TargetPreviewDebounceTimer = New-Object System.Windows.Forms.Timer
 $script:TargetPreviewDebounceTimer.Interval = 300
 $script:TargetPreviewDebounceTimer.Add_Tick({
     $this.Stop()
+    Update-AdminBox
     if ($script:SuppressPreviewUpdate) { return }
     # A .cpl typed or pasted brings its icon, as a dropped one does
     $typedTarget = Get-CleanInput $textTarget.Text
@@ -2876,6 +3054,7 @@ function New-ShortcutFromFields {
     $data = New-Object ShortcutData
     $data.Description = Get-ActiveDescription
     $data.AppId       = Get-ActiveAumid
+    $data.RunAsAdministrator = $chkAdmin.Checked
     if ($icon.Mode -eq 'standard') { $data.IconPath = $icon.File; $data.IconIndex = $icon.Index }
     $arguments = $textArgs.Text.Trim()
     $cplItem   = $null
@@ -2890,12 +3069,13 @@ function New-ShortcutFromFields {
     }
     elseif ($script:IsShellTarget) { $data.ShellPath = $target }
     else {
-        # A .cpl is made a shortcut to its Control Panel item, unless it is started with arguments
+        # A .cpl is made a shortcut to its Control Panel item, unless it is started with arguments, or
+        # as administrator, which Windows does for the file only
         if ($target.EndsWith('.cpl', [StringComparison]::OrdinalIgnoreCase) -and $arguments.Length -eq 0) { $cplItem = Resolve-CplControlPanelItem $target }
-        if ($null -ne $cplItem) {
+        if ($null -ne $cplItem -and (Test-StringEmpty $data.Description)) { $data.Description = $cplItem.Name }
+        if ($null -ne $cplItem -and -not $data.RunAsAdministrator) {
             $data.ShellPath = $cplItem.Path
-            if (Test-StringEmpty $data.Description) { $data.Description = $cplItem.Name }
-            if (Test-StringEmpty $data.AppId)       { $data.AppId = $cplItem.Path }
+            if (Test-StringEmpty $data.AppId) { $data.AppId = $cplItem.Path }
         }
         else {
             $data.TargetPath = $target
@@ -2997,7 +3177,7 @@ function Get-FieldsKey {
     $icon = if ($radioIcon_TargetDefault.Checked) { 'default' }
             elseif ($radioIcon_Base64.Checked)    { $TextboxIcon_Base64.Text }
             else                                  { "$($iconPathTextbox.Text)|$($script:CurrentIconIndex)|$($radioEmbedIcon.Checked)" }
-    return [string]::Join("`n", @((Get-CleanInput $textLnkPath.Text), $textTarget.Text, $textArgs.Text, $textWorkDir.Text, $textDescription.Text, $textAumid.Text, $icon))
+    return [string]::Join("`n", @((Get-CleanInput $textLnkPath.Text), $textTarget.Text, $textArgs.Text, $textWorkDir.Text, $textDescription.Text, $textAumid.Text, $icon, $chkAdmin.Checked))
 }
 
 #region -- TASKBAR PIN -
@@ -3005,6 +3185,7 @@ function Get-FieldsKey {
 $script:TaskbandSubKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
 $script:TaskbarPinBusy = $false
 $script:PinListChanged = $false     # the pin list changed between its reading and its writing
+$script:PinListChangesRead = 0
 
 # The pin list in the taskbar's registry key, with the values it was read from
 function Read-TaskbarPinList {
@@ -3033,9 +3214,21 @@ function Test-TaskbarPin {
     finally { if ($null -ne $key) { $key.Close() } }
 }
 
-# The pin list about to be changed. One in a form unknown here is left alone : that of a later
-# version of Windows, or one in which Windows reads more pins. The pins a damaged one lists no more
-# are added back from the shortcuts of the TaskBar folder, where Windows keeps one for each.
+# Takes the mutex of the pin list once the taskbar is up to date
+function Enter-PinList {
+    param($Key)
+    for ($attempt = 1; $attempt -le 100; $attempt++) {
+        $script:PinListChangesRead = [int]$Key.GetValue('FavoritesChanges', 0)
+        [TaskbarPinHelper]::WaitForTaskbarReading()
+        if (-not [TaskbarPinHelper]::AcquirePinMutex(5000)) { throw 'The taskbar is busy with its pins : try again.' }
+        if ([int]$Key.GetValue('FavoritesChanges', 0) -eq $script:PinListChangesRead) { return }
+        [TaskbarPinHelper]::ReleasePinMutex()
+    }
+    throw 'The pin list keeps changing : nothing was written.'
+}
+
+# The pin list about to be changed. One in a form unknown here is left alone; the pins a damaged one
+# lists no more are added back
 function Open-TaskbarPinList {
     param($Key)
     $state = Read-TaskbarPinList $Key
@@ -3055,26 +3248,22 @@ function Open-TaskbarPinList {
     return $state
 }
 
-# Writes the pin list : its two values, FavoritesVersion, then FavoritesChanges last, the counter the
-# taskbar compares before it reads its pins again (a DWORD that wraps around). The records go before
-# the entries, which never get fewer here : Windows drops the pins of a list that has fewer records
-# than entries, even for an instant. Nothing is written when either value changed since it was read
-# (explorer.exe does not always hold the mutex); everything is put back, last value first, when one
-# cannot be written, or when Windows read the whole list before and does not read the whole new one.
-# Returns $false when there was nothing to write.
+# Writes the pin list. Nothing is written when it changed since it was read; everything is put back when
+# that fails. Returns $false when there was nothing to write.
 function Save-TaskbarPinList {
     param($Key, $State)
     $favorites = $State.List.Favorites
     $resolve   = $State.List.Resolve
     if ([TaskbarPinHelper]::BytesEqual($favorites, $State.Favorites) -and [TaskbarPinHelper]::BytesEqual($resolve, $State.Resolve)) { return $false }
     $current = Read-TaskbarPinList $Key
-    if (-not [TaskbarPinHelper]::BytesEqual($current.Favorites, $State.Favorites) -or -not [TaskbarPinHelper]::BytesEqual($current.Resolve, $State.Resolve)) {
+    $changes = [int]$Key.GetValue('FavoritesChanges', 0)
+    $mayBeRead = $changes -ne $script:PinListChangesRead -and $favorites.Length -gt @($State.Favorites).Length
+    if ($mayBeRead -or -not [TaskbarPinHelper]::BytesEqual($current.Favorites, $State.Favorites) -or -not [TaskbarPinHelper]::BytesEqual($current.Resolve, $State.Resolve)) {
         $script:PinListChanged = $true
         throw 'The pin list keeps changing : nothing was written.'
     }
     $binary = [Microsoft.Win32.RegistryValueKind]::Binary
     $dword  = [Microsoft.Win32.RegistryValueKind]::DWord
-    $changes = [int]$Key.GetValue('FavoritesChanges', 0)
     $values = @(
         @{ Name = 'FavoritesResolve'; Data = $resolve;   Kind = $binary },
         @{ Name = 'Favorites';        Data = $favorites; Kind = $binary },
@@ -3103,8 +3292,7 @@ function Save-TaskbarPinList {
     return $true
 }
 
-# True when Windows' application resolver answers (it gives a shortcut to explorer.exe its
-# AppID) : an empty AppID then means Windows has none for the shortcut, not that it was not asked
+# True when Windows can tell the AppID of a shortcut
 $script:AppResolverAnswers = $null
 function Test-AppResolver {
     param([string]$Directory)
@@ -3120,10 +3308,7 @@ function Test-AppResolver {
     return $script:AppResolverAnswers
 }
 
-# The AppID of the application a shortcut opens in place of its target, '' for an ordinary shortcut :
-# a Store application started through Explorer or its execution alias, the one that replaces a
-# program of Windows (Notepad, Calculator), the Control Panel. Its windows have this AppID whatever
-# starts them : a pin under another one would stay off beside them.
+# The AppID of the application a shortcut opens in place of its target, '' for an ordinary shortcut
 function Get-OpenedAppId {
     param([string]$LnkPath)
     $target = [ShortcutHelper]::GetTargetPath($LnkPath)
@@ -3141,7 +3326,6 @@ function Get-OpenedAppId {
     elseif ($program -eq 'control.exe') { return 'Microsoft.Windows.ControlPanel' }
     elseif ($program -eq 'calc.exe') { $appId = 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
     else {
-        # Windows 11 redirects Notepad to the execution alias of the same name, when the user has it
         $optionsKey = "HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$program"
         for ($i = 0; $appId -eq '' -and $null -ne ($path = [Microsoft.Win32.Registry]::GetValue("$optionsKey\$i", 'FilterFullPath', $null)); $i++) {
             if ($path -eq $target -and [Microsoft.Win32.Registry]::GetValue("$optionsKey\$i", 'AppExecutionAliasRedirect', 0) -eq 1) { $appId = [TaskbarPinHelper]::GetAliasAppId([IO.Path]::Combine($aliasDir, $program)) }
@@ -3152,12 +3336,7 @@ function Get-OpenedAppId {
     return $appId
 }
 
-# The AppID a shortcut is pinned under, '' for a damaged one, and where it comes from (Source) :
-#   Own     : the shortcut carries it;
-#   Opened  : it is that of the application it opens in place of its target;
-#   Windows : Windows gives it;
-#   Item    : its target with its arguments (two shortcuts to control.exe are two items) or the
-#             item of the shell it points to; for a .cpl, its Control Panel item.
+# The AppID a shortcut is pinned under, '' for a damaged one, and where it comes from (Source)
 function Get-PinAppId {
     param([string]$LnkPath)
     try {
@@ -3182,8 +3361,7 @@ function Get-PinAppId {
     }
 }
 
-# True when two shortcuts are the same item of the taskbar : they have the same AppID or, without one
-# of their own, start the same thing (quotes around the arguments change the AppID Windows gives)
+# True when two shortcuts are the same item of the taskbar
 function Test-SamePinnedItem {
     param([string]$LnkPath, [string]$OtherLnkPath)
     $pin = Get-PinAppId $LnkPath; $other = Get-PinAppId $OtherLnkPath
@@ -3204,10 +3382,8 @@ function Test-ShortcutTarget {
     return -not [IO.Directory]::Exists([IO.Path]::GetPathRoot($target))
 }
 
-# The file of the TaskBar folder for a new pin : the shortcut's name when it is free, when its file is
-# this item's or, with MayReplace, when it is that of a dead pin (its target is gone, or it is damaged
-# and listed under no AppID); else ' (2)', ' (3)'..., as Windows does. The shortcut of another
-# application is never written over.
+# The file of a new pin : the shortcut's name when it is free (or, with MayReplace, that of a dead pin),
+# else ' (2)', ' (3)'... The shortcut of another application is never written over.
 function Get-NewPinPath {
     param([string]$LnkPath, $PinList, [bool]$MayReplace)
     $name = [IO.Path]::GetFileNameWithoutExtension($LnkPath)
@@ -3234,14 +3410,13 @@ function Set-TaskbarPin {
     $pin   = Get-PinAppId $LnkPath
     if ($pin.AppId -eq '') { throw 'The shortcut is damaged, or it points to nothing.' }
 
-    # The pin to update : the one with the shortcut's name when it is this item's, else the one with
-    # its AppID, which may have no shortcut in the TaskBar folder (an application Windows pinned itself)
+    # The pin to update, by its name, else by its AppID
     $path  = [IO.Path]::Combine($script:TaskbarPinDir, [IO.Path]::GetFileNameWithoutExtension($LnkPath) + '.lnk')
     $index = $list.IndexOfPath($path)
     $sameAppId = $list.IndexOfAppId($pin.AppId)
     if ($list.IsActive($index) -and [IO.File]::Exists($path) -and (Test-SamePinnedItem $LnkPath $path)) {
         if ($list.IsActive($sameAppId) -and $sameAppId -ne $index) {
-            # Another pin has this AppID already : both stay, this one under the AppID it had
+            # Another pin has this AppID already : both stay
             $pin = @{ AppId = [TaskbarPinHelper]::GetEntryAppId($list.GetEntry($index)); Source = 'Windows' }
         }
     }
@@ -3265,12 +3440,7 @@ function Set-TaskbarPin {
     $staged = [IO.Path]::Combine($StageDirectory, 'pinned.lnk')
     [IO.File]::Copy($LnkPath, $staged, $true)
     [IO.File]::SetAttributes($staged, [IO.FileAttributes]::Normal)
-    if ($KeepSettings -and $wasActive) { try { [ShortcutHelper]::CopySettings($path, $staged) } catch {} }
-    # Windows gives no AppID of its own to a shortcut to a .cpl, a script, a document or a folder, and
-    # lends the AppID a shortcut carries to every shortcut to the same item, the pinned one included.
-    # The pinned copy carries the AppID its pin is listed under : the taskbar, which computes it again
-    # when the shortcut changes, would otherwise find none and drop the pin. A program or a console,
-    # whose AppID Windows computes, keeps Windows' form.
+    if ($KeepSettings -and $wasActive) { try { [ShortcutHelper]::CopySettings($path, $staged, -not $script:AdminChosen) } catch {} }
     if ($pin.Source -eq 'Opened' -or ($pin.Source -ne 'Own' -and (Test-AppResolver $StageDirectory))) {
         $keepsWindowsForm = $pin.Source -eq 'Windows' -and [ShortcutHelper]::GetTargetPath($staged) -match '\.(exe|com|msc)$'
         if ($keepsWindowsForm -and $wasActive) { try { $keepsWindowsForm = [ShortcutHelper]::GetAppUserModelId($path) -ne $pin.AppId } catch {} }
@@ -3281,12 +3451,10 @@ function Set-TaskbarPin {
 
     $write = Write-ShortcutFile $staged $IcoBytes $path
     try {
-        # The taskbar compares write times in steps of 2 seconds
         if ($isUpdate -and $write.Changed -and ([IO.File]::GetLastWriteTimeUtc($path) - $write.WriteTime).TotalSeconds -lt 2) { [IO.File]::SetLastWriteTimeUtc($path, $write.WriteTime.AddSeconds(2)) }
         $appId = [TaskbarPinHelper]::GetShortcutAppId($path)
         if ($appId -eq '') { $appId = $pin.AppId }
-        # The entry already pointing to this file is kept, repaired when needed; the one of another
-        # item, or that Windows retired, is replaced at the same position
+        # The pin keeps its position
         if ($list.IsActive($index) -and [string]::Equals([TaskbarPinHelper]::GetEntryPath($list.GetEntry($index)), $path, [StringComparison]::OrdinalIgnoreCase)) {
             $entry = [TaskbarPinHelper]::FixEntry($list.GetEntry($index), $appId)
             if ($null -ne $entry) { $list.SetEntry($index, $entry, $true) }
@@ -3307,13 +3475,12 @@ function Set-TaskbarPin {
 
 # -- Pin a shortcut to the taskbar, or update its pin --
 # IcoBytes : the icon to embed in the pinned shortcut, or $null. KeepSettings : the pinned shortcut keeps
-# what the fields do not show ("Run as administrator"...), the given one having been made from them.
+# what the fields do not show (shortcut key...), the given one having been made from them.
 function Invoke-TaskbarPin {
     param([string]$LnkPath, [byte[]]$IcoBytes, [bool]$KeepSettings)
     $script:TaskbarPinBusy = $true
     $stageDirectory = $null
     try {
-        if (-not [TaskbarPinHelper]::AcquirePinMutex(5000)) { throw 'The taskbar is busy with its pins : try again.' }
         $key = $null
         try {
             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:TaskbandSubKey, $true)
@@ -3323,17 +3490,13 @@ function Invoke-TaskbarPin {
             $pin = $null
             for ($attempt = 1; $null -eq $pin; $attempt++) {
                 $script:PinListChanged = $false
+                Enter-PinList $key
                 try { $pin = Set-TaskbarPin $key $LnkPath $IcoBytes $KeepSettings $stageDirectory }
-                catch {
-                    if (-not $script:PinListChanged -or $attempt -ge 5) { throw }
-                    [System.Threading.Thread]::Sleep(200)
-                }
+                catch { if (-not $script:PinListChanged -or $attempt -ge 5) { throw } }
+                finally { [TaskbarPinHelper]::ReleasePinMutex() }
             }
         }
-        finally {
-            if ($null -ne $key) { $key.Close() }
-            [TaskbarPinHelper]::ReleasePinMutex()
-        }
+        finally { if ($null -ne $key) { $key.Close() } }
         if ($pin.ListChanged) { [TaskbarPinHelper]::SendPinNotify() }
         if ($pin.NeedsReload) { [TaskbarPinHelper]::NotifyShortcutChanged($pin.Path) }
         Remove-OldIconStream $pin.Write
@@ -3485,7 +3648,7 @@ function Build-IconIndexMenuItems {
 function Update-TargetLength {
     $length = (Get-CleanInput $textTarget.Text).Length
     if ($script:IsShellTarget) {
-        $labelTargetLen.Text      = "Shell CLSID"
+        $labelTargetLen.Text      = "Shell item"
         $labelTargetLen.ForeColor = Get-ModeColor 100,180,255 0,100,180
     }
     elseif ($script:IsUrlTarget) {
@@ -3617,6 +3780,27 @@ function Set-TargetMode {
     $labelLnkPath.Text = "Shortcut location ($($extensions[1])) :"
     # The preview says whether the icon file suits a .url
     Update-IconPreview
+}
+
+# -- "Run as admin", for a target Windows can run as administrator --
+# Its tick waits while the target cannot. An existing shortcut keeps its own setting until the user
+# clicks the box, which shows it then.
+$script:AdminWanted = $false
+$script:AdminChosen = $false
+function Update-AdminBox {
+    $target = Get-CleanInput $textTarget.Text
+    $chkAdmin.Enabled = $target -ne '' -and -not $script:IsUrlTarget -and [ShortcutHelper]::CanRunAsAdministrator($target, $script:IsShellTarget)
+    $chkAdmin.Checked = $chkAdmin.Enabled -and $script:AdminWanted
+}
+function Set-AdminBox {
+    param([bool]$Wanted)
+    $script:AdminWanted = $Wanted
+    $script:AdminChosen = $false
+    Update-AdminBox
+}
+function Sync-AdminBox {
+    param([string]$LnkPath)
+    if (-not $script:AdminChosen) { Set-AdminBox ([ShortcutHelper]::GetRunAsAdministrator($LnkPath)) }
 }
 
 # -- Dim the labels of the disabled fields --
@@ -3762,6 +3946,7 @@ function Import-LnkShortcut {
     # Kept as it is, even with characters the box does not take
     $script:ImportedAumid = [string][ShortcutHelper]::GetAppUserModelId($LnkPath)
     $textAumid.Text       = $script:ImportedAumid
+    Set-AdminBox ([ShortcutHelper]::GetRunAsAdministrator($LnkPath))
     # The icon : in a stream, the target's own (its first one, or none given), else in a file
     $icoBytes  = Read-AdsIcon $LnkPath
     $iconPath  = [Environment]::ExpandEnvironmentVariables([ShortcutHelper]::GetIconPath($LnkPath))
@@ -3785,6 +3970,7 @@ function Import-UrlShortcut {
     $urlShortcut = Read-UrlShortcut $UrlPath
     foreach ($box in @($textArgs, $textWorkDir, $textDescription, $textAumid)) { $box.Text = '' }
     Set-TargetText $urlShortcut.Url
+    Set-AdminBox $false
     $iconPath = [Environment]::ExpandEnvironmentVariables($urlShortcut.IconFile)
     Write-Log "  URL : $($urlShortcut.Url) | Icon : $iconPath index $($urlShortcut.IconIndex)" -Level Debug
     $iconExt = ''
@@ -4124,6 +4310,7 @@ function Set-DroppedTarget {
         if (-not (Test-StringEmpty $folder))    { $textWorkDir.Text = $folder }
         if (-not (Test-StringEmpty $comment))   { $textDescription.Text = $comment }
         if (-not (Test-StringEmpty $script:ImportedAumid)) { $textAumid.Text = $script:ImportedAumid }
+        if ([ShortcutHelper]::GetRunAsAdministrator($FilePath)) { Set-AdminBox $true }
     }
     elseif ((Test-StringEmpty $textWorkDir.Text) -and ([IO.File]::Exists($FilePath) -or [IO.Directory]::Exists($FilePath))) { $textWorkDir.Text = Get-FolderOf $FilePath }
     # The icon : a .cpl's own; the target's for a console, whose file holds none that can be read
@@ -4184,7 +4371,11 @@ $taskIconStream = New-Object System.IO.MemoryStream(,$script:AppIcoBytes)
 $taskIcon       = New-Object System.Drawing.Icon($taskIconStream)
 
 # -- Shortcuterie's own shortcut in the Start Menu --
-# Written at each start, for the icon and the pin of the window, and removed at the end unless Kept
+# Written at the start, for the icon and the pin of the window, and removed at the end unless Kept or pinned
+function Get-OwnDescription {
+    param([bool]$Kept)
+    return "$($script:AppName)$(if ($Kept) { ' [UserPinned]' })"
+}
 function Save-StartMenuShortcut {
     param([bool]$Kept)
     if (Test-StringEmpty $batFile) { return }
@@ -4194,9 +4385,9 @@ function Save-StartMenuShortcut {
         $stageDirectory = New-StagingDirectory
         $staged = [IO.Path]::Combine($stageDirectory, $script:LnkName)
         [ShortcutHelper]::Create($staged, (New-Object ShortcutData -Property @{
-            TargetPath  = $batFile
+            TargetPath  = $script:StartMenuTarget
             AppId       = $script:AppId
-            Description = "$($script:AppName) v$($script:Version)$(if ($Kept) { ' [UserPinned]' })" }))
+            Description = Get-OwnDescription $Kept }))
         Remove-OldIconStream (Write-ShortcutFile $staged $script:AppIcoBytes $path)
         $script:UserPinnedStartMenu = $Kept
         Write-Log "Start Menu shortcut written ($(if ($Kept) { 'kept' } else { 'temporary' }))"
@@ -4205,16 +4396,64 @@ function Save-StartMenuShortcut {
     finally { Remove-StagingDirectory $stageDirectory }
 }
 
-$startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
-$startMenuTarget = ''
-if ([IO.File]::Exists($startMenuLnk)) {
+# -- The Shortcuterie script of a path : its version, or $null when there is none to read --
+function Get-ScriptVersion {
+    param([string]$Path)
     try {
-        $script:UserPinnedStartMenu = [ShortcutHelper]::GetDescription($startMenuLnk).Contains('[UserPinned]')
-        $startMenuTarget = [ShortcutHelper]::GetTargetPath($startMenuLnk)
+        if ([UpdateHelper]::IsFileThere($Path, 2000) -and [IO.File]::ReadAllText($Path) -match "AppName\s+= `"$($script:AppName)`"\s+\`$script:Version\s+= \[version\]`"([\d.]+)`"") { return [version]$Matches[1] }
     } catch {}
+    return $null
 }
-# A kept shortcut follows the script when it moves, and stays kept
-if ($startMenuTarget -ne $batFile) { Save-StartMenuShortcut $script:UserPinnedStartMenu }
+# -- Put a version of the script in the place of another one, which stays when that fails --
+function Set-ScriptFile {
+    param([string]$Path, [byte[]]$Content)
+    $new = "$Path.$PID.new"
+    $old = "$Path.$PID.old"
+    try {
+        [IO.File]::WriteAllBytes($new, $Content)
+        [IO.File]::SetAttributes($Path, [IO.FileAttributes]::Normal)
+        [IO.File]::Replace($new, $Path, $old)
+    }
+    finally {
+        if ([IO.File]::Exists($old) -and -not [IO.File]::Exists($Path)) { [IO.File]::Move($old, $Path) }
+        foreach ($file in @($new, $old)) { try { [IO.File]::Delete($file) } catch {} }
+    }
+}
+# -- Make the copy a shortcut opens this version, when it is an older one --
+# False when the shortcut cannot go on with it : it is gone, out of reach, or cannot be written
+function Update-ScriptCopy {
+    param([string]$Path)
+    if ($Path -eq $batFile) { return $true }
+    $version = Get-ScriptVersion $Path
+    if ($null -eq $version) { Write-Log "No $($script:AppName) to open at $Path" -Level Warning; return $false }
+    if ($version -ge $script:Version) { return $true }
+    # Before 1.6, cmd.exe reads on in the file when its window closes : that copy waits for the end of this one
+    if ($version -lt [version]'1.6' -and @(Get-Process powershell, pwsh -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "$($script:AppName) v$version" }).Count) {
+        $script:CopyWaits = $true
+        return $true
+    }
+    try { Set-ScriptFile $Path ([IO.File]::ReadAllBytes($batFile)); Write-Log "Version $version updated : $Path"; return $true }
+    catch { Write-Log "Version $version cannot be updated : $Path : $($_.Exception.GetBaseException().Message)" -Level Warning; return $false }
+}
+# -- Shortcuterie's own shortcuts, in the Start Menu and in the taskbar, open this version or a later one --
+# Each keeps the copy it opens, updated, and opens this script when it cannot
+function Update-OwnShortcuts {
+    $script:CopyWaits = $false
+    $script:StartMenuTarget = $batFile
+    $description  = ''
+    $startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
+    if ([IO.File]::Exists($startMenuLnk)) {
+        try { $description = [ShortcutHelper]::GetDescription($startMenuLnk); $script:StartMenuTarget = [ShortcutHelper]::GetTargetPath($startMenuLnk) } catch {}
+    }
+    $script:UserPinnedStartMenu = $description.Contains('[UserPinned]')
+    if (-not (Update-ScriptCopy $script:StartMenuTarget)) { $script:StartMenuTarget = $batFile; $description = '' }
+    if ($description -ne (Get-OwnDescription $script:UserPinnedStartMenu)) { Save-StartMenuShortcut $script:UserPinnedStartMenu }
+    $pinnedLnk = [IO.Path]::Combine($script:TaskbarPinDir, $script:LnkName)
+    if (-not [IO.File]::Exists($pinnedLnk) -or -not (Test-TaskbarPin $pinnedLnk $script:AppId $false)) { return }
+    try { if (-not (Update-ScriptCopy ([ShortcutHelper]::GetTargetPath($pinnedLnk)))) { Invoke-TaskbarPin $startMenuLnk $script:AppIcoBytes $true } }
+    catch { Write-Log "The taskbar pin of $($script:AppName) was left as it is : $($_.Exception.Message)" -Level Warning }
+}
+Update-OwnShortcuts
 
 #region -- MAIN FORM -
 
@@ -4308,6 +4547,7 @@ $btnReset.Add_Click({
         $script:DeclinedSplitText = $null
         $script:SavedFields       = ''
         $script:LastPinnedFile    = ''
+        Set-AdminBox $false
     }
     finally {
         $script:SuppressAutoFill      = $false
@@ -4318,6 +4558,74 @@ $btnReset.Add_Click({
     }
     Write-Log "Interface reset by user"
 })
+
+# -- A new version : GitHub is asked for the latest release once a day at most --
+# Its answer, the tag of that release, stays in a file of the log folder, dated from then.
+$script:ReleasePage = 'https://github.com/Freenitial/Shortcuterie/releases/latest'
+$script:ReleaseFile = [IO.Path]::Combine($script:LogDir, 'latest-release.txt')
+$script:NewVersion  = ''     # the one to tell of, '' for none
+
+# The version a tag names ("v1.6"), '' unless it comes after this one
+function Get-LaterVersion {
+    param([string]$Tag)
+    if ($Tag -notmatch '^v?(\d{1,5}(\.\d{1,5}){1,3})$') { return '' }
+    $version = $Matches[1]
+    $latest, $current = @($version, "$($script:Version)") | ForEach-Object { [version][string]::Join('.', "$_.0.0".Split('.'), 0, 4) }
+    if ($latest -gt $current) { return $version }
+    return ''
+}
+function Set-LatestRelease {
+    param([string]$Tag)
+    $script:NewVersion = Get-LaterVersion $Tag
+    if ($script:NewVersion) { Write-Log "Version $($script:NewVersion) is available" }
+    $btnAbout.Invalidate()
+}
+function Request-LatestRelease {
+    $hours = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($script:ReleaseFile)).TotalHours   # since 1601 without a file
+    if ($hours -ge 0 -and $hours -lt 24) { return }
+    [UpdateHelper]::AskTag($script:ReleasePage, "$($script:AppName)/$($script:Version)", $form, [Action[string]]{
+        param($tag)
+        try { [IO.File]::WriteAllText($script:ReleaseFile, $tag) } catch {}
+        Set-LatestRelease $tag
+    })
+}
+
+# -- The update itself : the signed file of the latest release takes the place of this script --
+$script:ReleaseSigner = 'Leo Antonin Gillet'
+$script:UpdateButton  = $null        # in the About window, while it is open
+$script:IsUpdating    = $false
+function Set-Updating {
+    param([bool]$Updating)
+    $script:IsUpdating = $Updating
+    if ($null -eq $script:UpdateButton) { return }
+    $script:UpdateButton.Text    = if ($Updating) { 'Updating...' } else { 'Update' }
+    $script:UpdateButton.Enabled = -not $Updating
+}
+# Content : the downloaded file, or $null
+function Install-Release {
+    param([byte[]]$Content)
+    $stageDirectory = $null
+    try {
+        if ($null -eq $Content) { throw 'The download did not succeed.' }
+        $stageDirectory = New-StagingDirectory
+        $file = [IO.Path]::Combine($stageDirectory, 'release.ps1')     # the name under which Windows reads its signature
+        [IO.File]::WriteAllBytes($file, $Content)
+        $signature = Get-AuthenticodeSignature $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne $script:ReleaseSigner) { throw 'The signature of the downloaded file could not be verified.' }
+        if ((Get-LaterVersion "$(Get-ScriptVersion $file)") -eq '') { throw 'The downloaded file is not a later version.' }
+        Set-ScriptFile $batFile $Content
+        Write-Log "Version $($script:NewVersion) installed : $batFile"
+        $script:Restarts = $true
+        [System.Windows.Forms.Application]::Exit()
+    }
+    catch {
+        Write-Log "Version $($script:NewVersion) was not installed : $($_.Exception.GetBaseException().Message)" -Level Error
+        Set-Updating $false
+        [void][System.Windows.Forms.MessageBox]::Show("Version $($script:NewVersion) could not be installed.`n`n$($_.Exception.GetBaseException().Message)`n`nIts page opens, to download it.", $script:AppName, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+        Start-Process $script:ReleasePage
+    }
+    finally { if ($null -ne $stageDirectory) { Remove-StagingDirectory $stageDirectory } }
+}
 
 # About button (notch-style trapezoid)
 $script:notchTopWidth    = 96
@@ -4363,7 +4671,24 @@ $btnAbout.Add_Paint({
         if ($script:StartupDpiFactor -gt 0) { $aboutFontSize = 8.0 * $script:DPI_Factor / $script:StartupDpiFactor }
         $font = New-Object System.Drawing.Font("Arial", $aboutFontSize)
         $textBr = if ($script:IsDarkMode) { [System.Drawing.Brushes]::White } else { [System.Drawing.Brushes]::Black }
-        $g.DrawString("About", $font, $textBr, (New-Object System.Drawing.RectangleF(0,1,$s.Width,$s.Height)), $sf)
+        $area = New-Object System.Drawing.RectangleF(0,1,$s.Width,$s.Height)
+        if ($script:NewVersion) {
+            # A dot after the text, at the middle of its letters; both are centered together
+            $letters = [TextInk]::Measure("About", $font, $area, $sf, $g.TextRenderingHint, $s.Width, $s.Height)
+            $size    = [int]($s.Height * 0.3)
+            $size   += ($letters.Height - $size) % 2
+            $gap     = [int]($s.Height * 0.25)
+            $room    = $s.Width + 1 - $letters.Width - $size     # the right edge is drawn one pixel further than the left one
+            $gap    += ($room - $gap) % 2
+            $start   = ($room - $gap) / 2
+            $area.X  = $start - $letters.X
+            $dotBr   = New-Object System.Drawing.SolidBrush((Get-ModeColor 40,160,255 0,120,212))
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+            $g.FillEllipse($dotBr, ($start + $letters.Width + $gap), ($letters.Y + ($letters.Height - $size) / 2), $size, $size)
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Default
+            $dotBr.Dispose()
+        }
+        $g.DrawString("About", $font, $textBr, $area, $sf)
         $font.Dispose(); $sf.Dispose()
     }
     catch {
@@ -4381,11 +4706,12 @@ $btnAbout.Add_Click({
         $hdrBg = Get-ModeColor 32,32,32 255,255,255
         $subFg = Get-ModeColor 170,170,170 120,120,120
         $edge  = Get-ModeColor 80,80,80 180,180,180
-        $aboutForm = gen $null "CustomForm" "About" 0 0 380 310 "StartPosition=CenterParent" 'MaximizeBox=$false' 'MinimizeBox=$false' 'FormBorderStyle=FixedDialog' "BackColor=$bgCol" "ForeColor=$fgCol"
+        $top = if ($script:NewVersion) { 130 } else { 90 }     # where the text starts, under the band of a new version
+        $aboutForm = gen $null "CustomForm" "About" 0 0 380 ($top + 220) "StartPosition=CenterParent" 'MaximizeBox=$false' 'MinimizeBox=$false' 'FormBorderStyle=FixedDialog' "BackColor=$bgCol" "ForeColor=$fgCol"
         $aboutForm.SuspendLayout()
         $aboutForm.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Point)
         $aboutForm.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
-        $aboutForm.ClientSize = New-Object System.Drawing.Size(380, 310)
+        $aboutForm.ClientSize = New-Object System.Drawing.Size(380, ($top + 220))
         $headerPanel = gen $aboutForm "Panel" 0 0 380 90 "BackColor=$hdrBg"
         $headerIcon = gen $headerPanel "PictureBox" 20 13 64 64 "SizeMode=Normal"
         $headerIcon.Tag = $iconImage
@@ -4401,16 +4727,32 @@ $btnAbout.Add_Click({
             Save-StartMenuShortcut (-not $script:UserPinnedStartMenu)
             $this.Text = if ($script:UserPinnedStartMenu) { [char]0x2714 + " Start Menu" } else { "Keep in Start Menu" }
         })
-        $lblMadeBy = gen $aboutForm "Label" "Made by L$([char]0xE9)o Gillet - Freenitial" 20 108 0 0 "Font=Arial, 10" "AutoSize=$true" "ForeColor=$fgCol"
-        $linkGitHub = gen $aboutForm "LinkLabel" "(GitHub)" ($lblMadeBy.Location.X + $lblMadeBy.PreferredWidth + 2) 108 0 0 "Font=Arial, 10" "AutoSize=$true"
+        if ($script:NewVersion) {
+            $newsBand = gen $aboutForm "Panel" 0 90 380 40 "BackColor=0 78 140"
+            gen $newsBand "Label" "Version $($script:NewVersion) is available" 20 0 240 40 "TextAlign=MiddleLeft" "Font=Segoe UI, 9, Bold" "ForeColor=255 255 255" | Out-Null
+            $script:UpdateButton = gen $newsBand "Button" "" 272 9 88 22 "FlatStyle=Flat" "BackColor=255 255 255" "ForeColor=0 78 140" "HoverColor=222 236 249" 'TabStop=$false'
+            $script:UpdateButton.FlatAppearance.BorderSize = 0
+            Set-Updating $script:IsUpdating
+            $script:UpdateButton.Add_Click({
+                Set-Updating $true
+                [UpdateHelper]::Download("$($script:ReleasePage)/download/$($script:AppName).bat", "$($script:AppName)/$($script:Version)", $form, [Action[object]]{ param($content) Install-Release $content })
+            })
+        }
+        $lblMadeBy = gen $aboutForm "Label" "Made by L$([char]0xE9)o Gillet - Freenitial" 20 ($top + 18) 0 0 "Font=Arial, 10" "AutoSize=$true" "ForeColor=$fgCol"
+        $linkGitHub = gen $aboutForm "LinkLabel" "(GitHub)" ($lblMadeBy.Location.X + $lblMadeBy.PreferredWidth + 2) ($top + 18) 0 0 "Font=Arial, 10" "AutoSize=$true"
         $linkGitHub.LinkColor        = Get-ModeColor 100,180,255 0,102,204
         $linkGitHub.ActiveLinkColor  = Get-ModeColor 140,200,255 0,80,180
         $linkGitHub.VisitedLinkColor = $linkGitHub.LinkColor
         $linkGitHub.Add_LinkClicked({ Start-Process "https://github.com/Freenitial" })
-        gen $aboutForm "Label" "Embeds icons directly into .lnk files via NTFS ADS." 20 131 0 0 "Font=Arial, 9" "AutoSize=$true" "ForeColor=$subFg" | Out-Null
-        gen $aboutForm "Panel" "" 20 160 340 2 "BorderStyle=FixedSingle" | Out-Null
-        gen $aboutForm "Label" "Changelog :" 20 174 0 0 "Font=Arial, 10, Bold" "AutoSize=$true" "ForeColor=$fgCol" | Out-Null
+        gen $aboutForm "Label" "Embeds icons directly into .lnk files via NTFS ADS." 20 ($top + 41) 0 0 "Font=Arial, 9" "AutoSize=$true" "ForeColor=$subFg" | Out-Null
+        gen $aboutForm "Panel" "" 20 ($top + 70) 340 2 "BorderStyle=FixedSingle" | Out-Null
+        gen $aboutForm "Label" "Changelog :" 20 ($top + 84) 0 0 "Font=Arial, 10, Bold" "AutoSize=$true" "ForeColor=$fgCol" | Out-Null
         $aboutFormText = @"
+$([char]0x2022)  v1.6 : "Run as admin" box
+          Updates itself from this window
+          Pins shown next to another taskbar
+          Order of the pins kept
+
 $([char]0x2022)  v1.5 : Notepad, Calculator and Store apps pinned
           as the app they open
           Pin follows the fields, settings kept
@@ -4434,12 +4776,13 @@ $([char]0x2022)  v1.1 : Live DPI rescaling - UI polish
 
 $([char]0x2022)  v1.0 : Initial release
 "@
-        $changelogPanel = gen $aboutForm "Panel" "" 20 195 ($aboutForm.ClientSize.Width - 40) ($aboutForm.ClientSize.Height - 210) "AutoScroll=$true" "BackColor=$bgCol"
+        $changelogPanel = gen $aboutForm "Panel" "" 20 ($top + 105) ($aboutForm.ClientSize.Width - 40) 100 "AutoScroll=$true" "BackColor=$bgCol"
         $changelogLabel = gen $changelogPanel "Label" $aboutFormText 5 0 0 0 "Font=Consolas, 8" "AutoSize=$true" "ForeColor=$fgCol"
         $changelogLabel.MaximumSize = New-Object System.Drawing.Size(($changelogPanel.Width - 25), 0)
         $aboutForm.ResumeLayout($true)
         $aboutForm.Add_Shown({ Set-DarkScrollbars -Root $this -Dark $script:IsDarkMode })
         Show-ScaledDialog $aboutForm
+        $script:UpdateButton = $null
     }
     catch { Write-Log "About dialog error : $($_.Exception.Message)" -Level Error }
 })
@@ -4571,10 +4914,18 @@ $innerWidthR = $drR.Width - ($script:GroupPadding * 2)
 
 # Target path
 $labelTarget = gen $groupShortcut "Label" "Target (executable, file, folder, or command) :" $xLeftR 23 250 18  "AutoSize=$true"
-$labelTargetLen = gen $groupShortcut "Label" "0 / $($script:MaxTargetPath)" ($xLeftR + 252) 25 ($innerWidthR - 290) 18 "TextAlign=TopRight" "Font=Segoe UI, 7.5" "Anchor=Top,Left,Right" "AutoSize=$true"
+$labelTargetLen = gen $groupShortcut "Label" "0 / $($script:MaxTargetPath)" ($xLeftR + 246) 25 ($innerWidthR - 290) 18 "TextAlign=TopRight" "Font=Segoe UI, 7.5" "Anchor=Top,Left,Right" "AutoSize=$true"
 $btnBrowseTarget = gen $groupShortcut "Button" "Browse..." ($xLeftR + $innerWidthR - 70) 45 70 20 "Anchor=Top,Right"
 $btnControlPanel = gen $groupShortcut "Button" "Control Panel" ($xLeftR + $innerWidthR - 166) 45 88 20 "Anchor=Top,Right"
 $textTarget = gen $groupShortcut "TextBox" $xLeftR 45 ($innerWidthR - 174) 20 "Anchor=Top,Left,Right"
+$chkAdmin = gen $groupShortcut "ScalingCheckBox" "Run as admin" ($xLeftR + $innerWidthR - 96) 22 96 18 "Font=Segoe UI, 8.25" "Enabled=$false" "Anchor=Top,Right"
+$labelTargetLen.BringToFront()   # its margin is over that of the label before it
+# The counter comes right after the colon, which Windows draws at a place of its own at each scale
+function Set-CounterPlace {
+    $area    = New-Object System.Drawing.RectangleF(0, 0, $labelTarget.Width, $labelTarget.Height)
+    $letters = [TextInk]::Measure($labelTarget.Text, $labelTarget.Font, $area, (New-Object System.Drawing.StringFormat), 'SystemDefault', $labelTarget.Width, $labelTarget.Height)
+    $labelTargetLen.Left = $labelTarget.Left + $letters.Right
+}
 
 # Arguments
 $labelArgs = gen $groupShortcut "Label" "Arguments (optional) :" $xLeftR 78 150 18 "AutoSize=$true"
@@ -4650,7 +5001,7 @@ function Set-Theme {
     $btnAbout.BackColor = $script:AboutNormalColor
     # Panels and group boxes
     foreach ($control in @($panelLeft, $panelRight, $panelIconMethod, $groupIcon, $groupShortcut)) { $control.BackColor = $back }
-    foreach ($control in @($groupIcon, $groupShortcut, $labelIconSource, $labelIconMethod,
+    foreach ($control in @($groupIcon, $groupShortcut, $labelIconSource, $labelIconMethod, $chkAdmin,
                            $radioIcon_TargetDefault, $radioIcon_Base64, $radioIcon_AnyFile, $radioEmbedIcon, $radioStandardIcon)) { $control.ForeColor = $fore }
     $btnIconPreview.BackColor = Get-ModeColor 25,25,25 230,230,230
     $btnIconPreview.FlatAppearance.BorderColor = $border
@@ -5011,6 +5362,8 @@ $textTarget.Add_TextChanged({
         Invoke-TargetSplit $currentText
         $target = Get-CleanInput $textTarget.Text
     }
+    # An item of the shell is looked for : once the user pauses while typing
+    if (-not $isShell -or -not $textTarget.Focused -or $script:SuppressTargetSplit) { Update-AdminBox }
     # A .cpl typed again after another target brings its icon again
     if ($null -ne $script:CplIconTarget -and $target -ne $script:CplIconTarget) { $script:CplIconTarget = $null }
     # Refresh icon preview when Target Default is selected (icon depends on target), and take
@@ -5025,6 +5378,25 @@ $textTarget.Add_TextChanged({
     Update-TargetLength
     Update-ArgsLength
 })
+$chkAdmin.Add_Click({
+    $script:AdminWanted = $this.Checked
+    $script:AdminChosen = $true
+    Write-Log "Run as administrator : $($this.Checked)"
+    Request-CreateButtonUpdate
+})
+$script:ToolTip.SetToolTip($chkAdmin, 'Windows asks for permission at each start')
+# A disabled box gets no mouse event : the group around it does
+$script:AdminTipShown = $false
+$groupShortcut.Add_MouseMove({
+    param($s, $e)
+    $isOver = -not $chkAdmin.Enabled -and $textTarget.Text.Trim() -ne '' -and $chkAdmin.Bounds.Contains($e.Location)
+    if ($isOver -eq $script:AdminTipShown) { return }
+    $script:AdminTipShown = $isOver
+    if ($isOver) { $script:ToolTip.Show('Windows cannot run this kind of target as administrator', $groupShortcut, $chkAdmin.Left, $chkAdmin.Bottom) }
+    else         { $script:ToolTip.Hide($groupShortcut) }
+})
+$groupShortcut.Add_MouseLeave({ if ($script:AdminTipShown) { $script:AdminTipShown = $false; $script:ToolTip.Hide($groupShortcut) } })
+
 # Target lost focus : auto-split if user typed a target+args combo manually
 $textTarget.Add_Leave({
     $currentText = $textTarget.Text
@@ -5187,11 +5559,12 @@ $btnCreate.Add_Click({
             throw "The destination cannot hold NTFS alternate data streams (FAT, exFAT, some cloud folders), which embedding an icon requires.`n`nSwitch to 'Standard path' or choose an NTFS or ReFS destination."
         }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lnkPath))
-        # An existing shortcut keeps what the fields do not show ("Run as administrator"...)
-        if ($extension -eq '.lnk' -and [IO.File]::Exists($lnkPath)) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged) } catch {} }
+        # An existing shortcut keeps what the fields do not show (shortcut key...)
+        if ($extension -eq '.lnk' -and [IO.File]::Exists($lnkPath)) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged, -not $script:AdminChosen) } catch {} }
         $write = Write-ShortcutFile $staged $icon.IcoBytes $lnkPath
         Remove-OldIconStream $write
         if ($write.Existed) { [TaskbarPinHelper]::NotifyShortcutChanged($lnkPath) }
+        if ($extension -eq '.lnk') { Sync-AdminBox $lnkPath }
         $script:SavedFields = Get-FieldsKey
         $action = if ($write.Existed) { 'Updated' } else { 'Created' }
         Write-Log "Shortcut $($action.ToLower()) : $lnkPath -> $(Get-CleanInput $textTarget.Text) (icon : $($icon.Mode))"
@@ -5229,8 +5602,9 @@ $btnPin.Add_Click({
             $staged = [IO.Path]::Combine($stageDirectory, "$name.lnk")
             Write-Log "Pin to Taskbar : a shortcut made from the fields, $name"
             $icon = New-ShortcutFromFields $staged $name -ForPin
-            if ($isOnDisk) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged) } catch {} }
+            if ($isOnDisk) { try { [ShortcutHelper]::CopySettings($lnkPath, $staged, -not $script:AdminChosen) } catch {} }
             Invoke-TaskbarPin $staged $icon.IcoBytes (-not $isOnDisk)
+            Sync-AdminBox $script:LastPinnedFile
         }
     }
     catch {
@@ -5378,16 +5752,19 @@ $form.add_DpiScaleChanged({
     # rescaled. Only re-center the button, authoritatively, after Control.Scale
     # + the titleBar Resize handler.
     $btnAbout.Location = New-Object System.Drawing.Point([int](($titleBar.Width - $btnAbout.Width) / 2), 0)
+    Set-CounterPlace
     $form.Invalidate($true)
 })
 
 $form.Add_Load({
     Update-LoadingPopup 95 "Finalizing..."
+    Set-CounterPlace
     # Detect and apply system theme before the form becomes visible
     $isDarkSystem = $false
     try { $isDarkSystem = Test-SystemDarkMode } catch {}
     Write-Log "System theme detected : $(if ($isDarkSystem) {'Dark'} else {'Light'})"
     $script:SystemDarkMode = $isDarkSystem
+    if ([IO.File]::Exists($script:ReleaseFile)) { try { Set-LatestRelease ([IO.File]::ReadAllText($script:ReleaseFile).Trim()) } catch {} }
     # The theme is applied in both cases : the box already unchecked raises no CheckedChanged
     if ($chkDarkMode.Checked -eq $isDarkSystem) { Set-Theme $isDarkSystem }
     else                                         { $chkDarkMode.Checked = $isDarkSystem }
@@ -5412,6 +5789,7 @@ $form.Add_Shown({
     Update-ArgsLength
     Update-CreateButtonState
     $form.BringToFront()
+    Request-LatestRelease
     [System.Windows.Forms.Application]::DoEvents()
     Write-Log "Main form initialization complete"
 })
@@ -5449,6 +5827,7 @@ function Invoke-ApplicationCleanup {
     if ($null -ne $taskIcon)       { try { $taskIcon.Dispose() }       catch {} }
     if ($null -ne $taskIconStream) { try { $taskIconStream.Dispose() } catch {} }
     # Start Menu shortcut lifecycle
+    if ($script:CopyWaits) { Update-OwnShortcuts }
     $taskbarPinExists = Test-TaskbarPin ([IO.Path]::Combine($script:TaskbarPinDir, $script:LnkName)) $script:AppId $true
     if ($taskbarPinExists) { Write-Log "Taskbar pin exists, preserving Start Menu shortcut as icon source" }
     $startMenuLnk = [IO.Path]::Combine($script:StartMenuDir, $script:LnkName)
@@ -5484,12 +5863,13 @@ $form.ResumeLayout($true)
 [System.Windows.Forms.Application]::Run($form)
 try { $form.Dispose() } catch {}
 Write-Log "=== $($script:AppName) ended ==="
+if ($script:Restarts) { [void][System.Diagnostics.Process]::Start((New-Object System.Diagnostics.ProcessStartInfo -ArgumentList $batFile -Property @{ UseShellExecute = $true })) }
 
 # SIG # Begin signature block
 # MIIjRAYJKoZIhvcNAQcCoIIjNTCCIzECAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCArzhB38etmwPmH
-# Qz3GzHuIk23+gmKaHmpLz53edhO0xaCCDcowggbWMIIEvqADAgECAhBIhx2qURo9
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCC4z46K9KRFI/SK
+# hLKhFfNtnYZANla7FTWYpDTcqH3W+aCCDcowggbWMIIEvqADAgECAhBIhx2qURo9
 # DzW+lpkouSS/MA0GCSqGSIb3DQEBCwUAMHUxCzAJBgNVBAYTAkdSMTcwNQYDVQQK
 # DC5IZWxsZW5pYyBBY2FkZW1pYyBhbmQgUmVzZWFyY2ggSW5zdGl0dXRpb25zIENB
 # MS0wKwYDVQQDDCRIQVJJQ0EgQ29kZSBTaWduaW5nIFJTQSBSb290IENBIDIwMjEw
@@ -5567,25 +5947,25 @@ Write-Log "=== $($script:AppName) ended ==="
 # bmljIEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExIDAeBgNV
 # BAMMF0hBUklDQSBDb2RlIFNpZ25pbmcgUlNBAhAcOi6pU1sj12H693FwF6LvMA0G
 # CWCGSAFlAwQCAQUAoIHGMBkGCSqGSIb3DQEJAzEMBgorBgEEAYI3AgEEMBwGCisG
-# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCC8rviK8g56
-# CCR9Ca3VgDUuOZ2VCMIIbxoEadmhUIM1gTBaBgorBgEEAYI3AgEMMUwwSqAagBgA
+# AQQBgjcCAQsxDjAMBgorBgEEAYI3AgEVMC8GCSqGSIb3DQEJBDEiBCAUquPNlGAM
+# MYmQmGoxiWTYL4HwX2guMt/4yaC19B+mCTBaBgorBgEEAYI3AgEMMUwwSqAagBgA
 # UwBoAG8AcgB0AGMAdQB0AGUAcgBpAGWhLIAqaHR0cHM6Ly9naXRodWIuY29tL0Zy
-# ZWVuaXRpYWwvU2hvcnRjdXRlcmllMA0GCSqGSIb3DQEBAQUABIICAC1XDcS7EGvj
-# p6HkZZAefi3E2ArqexSEfBYaZqWGUSs2/8Ycb1FWblBSL7/Luo6gAeh48qqYoUmZ
-# ytuv4ttJsD4fy6Xt3d2ga0DiXuDUNbWzNX+YHQmtzuLxp7eI4yQCHju7hN/4enUz
-# AeyPUoOI9ND1rhgQ9lhZlBldiqS2W93f/EshUjbANh+fPNN1JB6wA19/cb+2HgC/
-# KvT+HmILAb3bqBUNGtXFiVCabXlGFISiviLlAGe/oX70GMuWrELpOvSEz3wIKSQZ
-# jXggoZIsftAg7d0/9X6xr1HLUv8s2Pz6RwBHHPrlrX5wQw1DUvfwLukPJwnmEqw1
-# G0cSoiH8ezqXHpo/d8uLqxdzz0X2smoCFq8rW4SE3zZkhVH7mJXJFM3+dJkVBZwF
-# buFTWDSpqr/2xrefqTG9BavA3a1bhsaa9iA58CJg7MMrbCtVgPizTShtdQbVU7Gb
-# eWmTI+iAAdOtzYTGHiX91vI7g4JJizDFrtcALL9DVSrUEoySt0gdVuPz5JZYFtFe
-# 87toSKAt9C0fAq83REcZymLY3jDw3qhD6RbCafGGs8QqAdbCN5OucYXOzt8opvNv
-# VKm9GeZJ3VuzrOIfI9yVIz5OqVPnY07tfQoH4K+dvuDphhnIzSc2YKo4HgvdoGnW
-# YHnMJv4KrJKPLGeFukBvdR9tbVpBccoEoYIRXDCCEVgGCisGAQQBgjcDAwExghFI
+# ZWVuaXRpYWwvU2hvcnRjdXRlcmllMA0GCSqGSIb3DQEBAQUABIICAD+xNtz4qpXO
+# 21wDz1qaBARFJ7HETuERB/SicYiuB+csbJa8PIZ55rFoE09nmBBJrZOuBt8SbvCs
+# XhLOen6ih8nvyyi8C7QezJ3gFzTrB67nhN8orpaxOJEzBl/YoBEXFZri1+oa7ekr
+# iLfhPBSjr8nmFRQ7+wqf/Lbr6YpUNV23lHaAR5Q1XbfqREQNyJgm5lzGVf00Ovs+
+# hHmFZKy1l2iKdX1ijrlRRtNIg77etC7X86nZM+J9sF6oaBBrpJ+7sp96a1hf2Fom
+# SIGeA9VJM1aHlVn/IItOJk2yvc1vU8pym+9ncWrFJV11TpSMq1b95/NzPelmB7pK
+# mnGLto7tC4luy6WSFydKoeUxjO7saZRjzhqghsBCBBcT/oWjNIOgbZ2og4XAb0Yl
+# WQ3JOHp2JRKf1IcYM3PN44iMSt4RvdVGhNALbwQyxXMvSs8FFmo0vkLEgLSyIM3V
+# kNBuIR8nche0nyTasoH66450n5uiHiIYrBOAex8BQAEd+FbNS0usdDwB/fiCg2nZ
+# 3V3yvlYi2RQvH5uW6U6GbjD+eK4HtJ7cTu3DwClPGewYNJKyvEeN5ENX9w4q2Xfs
+# hAsRDkIVmKCfXhzAOU11acisFKTtbmVzUu0xluZ5+9gV8569JM8qdq2yY5O4ddnZ
+# 9xC+exQdntWc6+DFBQO0LuIcc45jd5JeoYIRXDCCEVgGCisGAQQBgjcDAwExghFI
 # MIIRRAYJKoZIhvcNAQcCoIIRNTCCETECAQMxDTALBglghkgBZQMEAgEwcQYLKoZI
-# hvcNAQkQAQSgYgRgMF4CAQEGBmeBDAEEAjAxMA0GCWCGSAFlAwQCAQUABCAkenJN
-# hapCUkLL7STM57amgsBki6Q8LcsChiAfd08/+wIIbC+lBUydCkUYDzIwMjYxMjI3
-# MDIzMjM2WjADAgEBoIINBTCCBhkwggQBoAMCAQICEH+nfTJ4vPKFqubyhlDsrHIw
+# hvcNAQkQAQSgYgRgMF4CAQEGBmeBDAEEAjAxMA0GCWCGSAFlAwQCAQUABCCimIGz
+# 33TAzGjVEUHcsH7m6XJk1cuz6PUKXHq2ZGI8FgIII9BNPaiBBWUYDzIwMjcwMTAy
+# MDU1OTA1WjADAgEBoIINBTCCBhkwggQBoAMCAQICEH+nfTJ4vPKFqubyhlDsrHIw
 # DQYJKoZIhvcNAQELBQAwdjELMAkGA1UEBhMCR1IxNzA1BgNVBAoMLkhlbGxlbmlj
 # IEFjYWRlbWljIGFuZCBSZXNlYXJjaCBJbnN0aXR1dGlvbnMgQ0ExLjAsBgNVBAMM
 # JUhBUklDQSBUaW1lLXN0YW1waW5nIENlcnRpZmljYXRlcyBSU0EwHhcNMjYxMTEx
@@ -5659,20 +6039,20 @@ Write-Log "=== $($script:AppName) ended ==="
 # bmQgUmVzZWFyY2ggSW5zdGl0dXRpb25zIENBMS4wLAYDVQQDDCVIQVJJQ0EgVGlt
 # ZS1zdGFtcGluZyBDZXJ0aWZpY2F0ZXMgUlNBAhB/p30yeLzyharm8oZQ7KxyMAsG
 # CWCGSAFlAwQCAaCCAWcwGgYJKoZIhvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqG
-# SIb3DQEJBTEPFw0yNjEyMjcwMjMyMzZaMCsGCSqGSIb3DQEJNDEeMBwwCwYJYIZI
-# AWUDBAIBoQ0GCSqGSIb3DQEBCwUAMC8GCSqGSIb3DQEJBDEiBCB1epd3q1RKlLsO
-# JPjaqIhLvBRtwh3qRUhzZCfrmiPNdTCBzAYLKoZIhvcNAQkQAi8xgbwwgbkwgbYw
+# SIb3DQEJBTEPFw0yNzAxMDIwNTU5MDVaMCsGCSqGSIb3DQEJNDEeMBwwCwYJYIZI
+# AWUDBAIBoQ0GCSqGSIb3DQEBCwUAMC8GCSqGSIb3DQEJBDEiBCDR8+/ns0bygkX8
+# p8PpkrTUfd3lgqCC15ZksGrkkD4FmTCBzAYLKoZIhvcNAQkQAi8xgbwwgbkwgbYw
 # gbMEIJGaUpz2Th4l64tA5uL2tMuy1MiiWz9SIy0WkmhnieGTMIGOMHqkeDB2MQsw
 # CQYDVQQGEwJHUjE3MDUGA1UECgwuSGVsbGVuaWMgQWNhZGVtaWMgYW5kIFJlc2Vh
 # cmNoIEluc3RpdHV0aW9ucyBDQTEuMCwGA1UEAwwlSEFSSUNBIFRpbWUtc3RhbXBp
 # bmcgQ2VydGlmaWNhdGVzIFJTQQIQf6d9Mni88oWq5vKGUOyscjANBgkqhkiG9w0B
-# AQsFAASCAYB2gCvkhj0yuj5rTT57COjbgPbO+kcX2RwlPKPJ2WEnuCt4ibuiwfjc
-# 3fWO1VXcwcs7G0aba/OqeX9IzKvRptehsRmSoAzqesqVhZEaNUfj9jtIQks+XZz3
-# 8EUc+og0PWlQrcJ9SHGZHFJbgqnqhkWl6g+bwm0Wj6jb6//TqZJ4SIIIsEJ8IlKB
-# DeiboLKI6Wie74r2GmqTA9myCBAWNs69wgxNKPbhOLwM2BTCw2OqcAcC2na3cXJU
-# /MZVb2odvDeDa4hFE3wqmw+d7VaqW8z9mfxWD0hJ3AfLRStAJ5U9rdKznK+QU3Wc
-# XLQcUO4cHJMjltiLoKDsZ+KPzuKXm25PtSH9D5M9j3vkZ8Y2f1+AwYhE9KhBk99k
-# CHJWSVxU35bR7e4dQyRDTONg3uLDFl52iRChKhZPYyksUqYZYVg5MmH/i6GoppUY
-# DWHsH7a14vRKCYnihKCuvzc7+sq+1vpcVHjHe2ppKLOdbH4EJ1+4ZtCCKgt/p8ub
-# j+Cj3EOUzd4=
+# AQsFAASCAYBhkTXZna+ItVsdi9hPp3X0k+/kiSixWN7omWyGIW/uO3WqK1/gUJJk
+# 1gd2tDgkFV9XAPNsCozcNsgXRxdw+BT6hXmOeOJcZE+URB3+uZOIyvfm9NyIbin2
+# Eg/5fQNNfKWM/OSOW4C5fDHywU0hlR+MwOnYAHrnM7Kif8caGH73yuU0bWWO/2X/
+# 7x3zkBKH73BPNZsOOZfvfIrmnwQVhDdYcZQ7MD6/9X/bkSdtjWxaGZMvLXIkBG19
+# 7+uenFUO1HoR23C+njQM+wDQiN5gpR5oQKU6TV+9jCG5sAyl/rtvn6vuaBbb3i+K
+# ixnm8xEjxCm4rikI+g1RcSiC0Cgil4e3br4EYAASgfareYliAKh0jugRHizInbkE
+# lgNgkoExnWKMPPVp5wy4pvIrK9ZzhtHrChQntdcvqW3OC7j11EP8joYNtoISuhlS
+# um5cgKgun0IQ1zrgypnNgMciSae8tFgqUAysVYP3UQ7VHZhks5Xc7brzvmdFyqNL
+# 2fZU8Y1RQOQ=
 # SIG # End signature block

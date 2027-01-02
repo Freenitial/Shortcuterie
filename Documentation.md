@@ -20,6 +20,7 @@ This document explains the techniques used by Shortcuterie to embed icons inside
   - [IShellLink COM Interface](#ishelllink-com-interface)
   - [AppUserModelID (AUMID)](#appusermodelid-aumid)
   - [PIDL-Based Shell Shortcuts](#pidl-based-shell-shortcuts)
+  - [Run as Administrator](#run-as-administrator)
 - [Icon Resolution Chain](#icon-resolution-chain)
   - [Step 1: SHGetFileInfo SHGFI_ICONLOCATION](#step-1-shgetfileinfo-shgfi_iconlocation)
   - [Step 2: AssocQueryString ASSOCSTR_DEFAULTICON](#step-2-assocquerystring-assocstr_defaulticon)
@@ -223,7 +224,7 @@ link.SetIconLocation(finalPath + ":icon-XXXXXXXX.ico", 0);  // Its own stream th
 WriteInPlace(finalPath, File.ReadAllBytes(temporaryPath));  // Same file, new content
 ```
 
-An existing shortcut that is updated keeps its position on the desktop, its other streams and its taskbar pin, and what Shortcuterie does not show: shortcut key, window state and *Run as administrator*. When anything fails on the way, its previous content is written back.
+An existing shortcut that is updated keeps its position on the desktop, its other streams and its taskbar pin, and what Shortcuterie does not show: shortcut key and window state. When anything fails on the way, its previous content is written back.
 
 ### AppUserModelID (AUMID)
 
@@ -261,6 +262,21 @@ link.SetIDList(pidl);
 `SHParseDisplayName` converts a shell path (e.g., `shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App` or `::{CLSID}`) into a binary PIDL. `SetIDList` stores this PIDL in the **LinkTargetIDList** section of the .lnk.
 
 The PIDL is an opaque binary blob - a chain of variable-length `SHITEMID` structures terminated by a 2-byte zero. Each SHITEMID represents one level in the shell namespace hierarchy.
+
+### Run as Administrator
+
+*Run as administrator* is one bit of the header's link flags (`SLDF_RUNAS_USER`, 0x2000), written through `IShellLinkDataList::SetFlags`. Windows then runs the `runas` command of the target instead of its usual one. **A target that has no such command starts as usual, without a word**, which is why the box is greyed out for it.
+
+Whether it has one is asked from Windows rather than looked up in a list of extensions:
+
+```csharp
+AssocQueryString(0, ASSOCSTR_COMMAND, ".msc", "runas", null, ref length);   // A file: by its type
+IQueryAssociations::GetString(0, ASSOCSTR_COMMAND, "runas", ...)            // An app or another item of the shell: its own
+```
+
+The answer follows the programs installed: a type gets the box as soon as its program offers the command.
+
+A `.cpl` file is normally made a shortcut to its Control Panel item, which has no `runas` command: as administrator, the shortcut points to the file itself. A shortcut or a pin that already exists keeps its own setting until the box is clicked.
 
 ---
 
@@ -346,6 +362,7 @@ Refer to this project : https://github.com/Freenitial/Pin-Taskbar
 | **Negative icon resource IDs** | Some icon references use resource IDs (negative integers) instead of sequential indices. They are read from the PE resource table by their ID, with every native size. |
 | **URL shortcuts (.url)** | Written and read through Windows' Internet Shortcut object, which keeps characters outside the ANSI code page in the file's Unicode section. The rest of the file is read in the system's ANSI code page. A .url references its icon file, so only an .ico, .exe or .dll can be its icon. |
 | **PowerShell versions** | Runs on Windows PowerShell 2.0 to 5.1 and on PowerShell 7. The launcher uses Windows PowerShell, of the system's own architecture even when a 32-bit program starts it, else PowerShell 7. On PowerShell 7 (.NET), the C# code is compiled against .NET's reference assemblies and the Windows Forms assemblies. |
+| **Updating the script while it runs** | `cmd.exe` reads a batch file again at each line, from the position it had reached. Nothing follows the script on its own line of the launcher but `& exit /b`, already read, so the file can be replaced by another version under an open window. An open version older than 1.6 is replaced once the new window closes. The new file is written next to the old one, then takes its place in one step (`File.Replace`). A shortcut whose file does not answer within 2 seconds (a server that is off) opens the running one instead. |
 | **Web addresses in the taskbar** | A pinned address opens in the default browser, and shows its icon unless another one is chosen. |
 | **Store apps** | A shortcut to a Store app is read back as `shell:AppsFolder\<AUMID>`, so it can be edited and written again. |
 | **Elevated processes (admin)** | UIPI blocks OLE drag-drop from non-elevated Explorer. Shortcuterie falls back to `WM_DROPFILES` via `ChangeWindowMessageFilterEx`. |

@@ -15,6 +15,7 @@ A Windows shortcut (.lnk) creation tool that can embed custom icons directly ins
 - **Special Targets Support** - Create shortcuts to UWP apps, .cpl, .msc, URL, with their correct (or custom) icon
 - **Drag & Drop Zones** - Drag & drop files onto specific zones with visual highlighting
 - **Taskbar Pinning** - Pin any shortcut directly to the taskbar
+- **Run as Administrator** - One box for programs, scripts, consoles and apps
 - **Auto Target/Args Split** - Paste a full command line and it splits target from arguments automatically
 - **Single .bat File** - No installation, no dependencies.
 
@@ -54,7 +55,19 @@ The entire window is a drop target with zone-based routing:
 
 ### Taskbar Pinning
 
-Click **Pin to Taskbar** to add the shortcut into the taskbar. This works for executables, UWP apps, Control Panel applets, consoles, documents, scripts, folders and URLs. When the shortcut is already pinned, the button reads **Update Pin** and updates the pinned item in place, icon included, and keeps what was set on it (*Run as administrator*, shortcut key...). It pins what the fields show, whether or not the shortcut was saved. A program Windows replaces with a Store app (Notepad, Calculator) is pinned as that app: one button, lit when it runs.
+Click **Pin to Taskbar** to add the shortcut into the taskbar. This works for executables, UWP apps, Control Panel applets, consoles, documents, scripts, folders and URLs. When the shortcut is already pinned, the button reads **Update Pin** and updates the pinned item in place, icon included, and keeps what was set on it (shortcut key, window size...). It pins what the fields show, whether or not the shortcut was saved. A program Windows replaces with a Store app (Notepad, Calculator) is pinned as that app: one button, lit when it runs.
+
+### Run as Administrator
+
+Tick **Run as admin** and Windows starts the target as administrator, from the shortcut as well as from its pin. This works for programs, `.bat`, `.cmd`, `.msc`, `.cpl` and many apps (Terminal, Paint...). The box is greyed out for what Windows cannot run as administrator: documents, pictures, `.ps1` files, folders, web addresses. For these, choose a program as the target and the file as its argument.
+
+### Updates
+
+A blue dot on **About** tells that a new version is available: the **Update** button of that window installs it in place of the file you use, and starts it again. Your shortcuts and your pin go on working.
+
+You can also open a new `Shortcuterie.bat` from any folder: the older one that your Start Menu shortcut or your pin opens is then replaced too. If it is gone or cannot be written, they open the new file instead.
+
+Shortcuterie asks GitHub for its latest version once a day at most, and sends nothing about you. Only a file signed by the author is installed.
 
 ## Limitations
 
